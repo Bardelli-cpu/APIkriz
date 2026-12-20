@@ -2,10 +2,11 @@ import streamlit as st
 from google import genai
 from datetime import datetime
 import json
+import re
 import time
 
 # =========================================================
-# APIKRIZ 2.2 - KOTA KONTROLLÜ VE OPTİMİZE KRİZ HAFIZASI
+# APIKRIZ 2.3 - DENETİMLİ KRİZ HAFIZASI VE KAYNAK KAYIT DEFTERİ
 # =========================================================
 
 st.set_page_config(
@@ -79,6 +80,30 @@ def fresh_resources():
     }
 
 
+def fresh_resource_ledger():
+    # Sayısal miktar bilinmiyorsa None tutulur; sıfır varsayılmaz.
+    return {
+        key: {"quantity": None, "unit": "", "evidence": "", "updated_turn": 0}
+        for key in ["personel", "yatak", "sedye", "ekipman", "sarf_malzeme"]
+    }
+
+
+def normalize_title(value):
+    return re.sub(r"\s+", " ", str(value or "").strip().casefold())
+
+
+def full_decision_record():
+    records = []
+    for index, item in enumerate(st.session_state.decision_history, start=1):
+        records.append(
+            f"KARAR {index} | {item.get('time', '')}\n"
+            f"ÖĞRENCİ KARARI: {item.get('decision', '')}\n"
+            f"KRİZ KOORDİNATÖRÜ GERİ BİLDİRİMİ: {item.get('response', '')}"
+        )
+    joined = "\n\n".join(records)
+    return joined[-40000:] if len(joined) > 40000 else joined
+
+
 DEFAULTS = {
     "started": False,
     "evaluated": False,
@@ -92,6 +117,8 @@ DEFAULTS = {
     "decision_history": [],
     "issues": fresh_issues(),
     "resources": fresh_resources(),
+    "resource_ledger": fresh_resource_ledger(),
+    "resource_audit": [],
     "last_error": None,
     "turn_busy": False
 }
@@ -124,11 +151,7 @@ def build_history(max_messages=10, max_chars=12000):
 
 
 def get_decisions():
-    return [
-        m["content"]
-        for m in st.session_state.messages
-        if m["role"] == "user"
-    ]
+    return [m["content"] for m in st.session_state.messages if m["role"] == "user"]
 
 
 def state_summary():
@@ -138,8 +161,7 @@ def state_summary():
         issue_text = "Henüz yapılandırılmış kriz olayı kaydı yok."
     else:
         issue_text = "\n".join(
-            f"- {x.get('title', 'Başlıksız olay')} | "
-            f"Durum: {x.get('status', 'Açık')} | "
+            f"- {x.get('title', 'Başlıksız olay')} | Durum: {x.get('status', 'Açık')} | "
             f"Son bilgi: {x.get('latest_update', 'Belirtilmedi')} | "
             f"Kaynak: {x.get('source', 'Simülasyon')}"
             for x in issues
@@ -149,19 +171,22 @@ def state_summary():
 MEVCUT KRİZ OLAYLARI:
 {issue_text}
 
-MEVCUT KAYNAK DURUMU:
+MEVCUT KAYNAK DURUMU (AÇIKLAMA):
 {json.dumps(st.session_state.resources, ensure_ascii=False, indent=2)}
+
+SAYISAL KAYNAK DEFTERİ:
+{json.dumps(st.session_state.resource_ledger, ensure_ascii=False, indent=2)}
+
+SON KAYNAK HAREKETLERİ:
+{json.dumps(st.session_state.resource_audit[-20:], ensure_ascii=False, indent=2)}
 """
 
 
-# -------------------- API İSTEK YÖNETİMİ --------------------
 def ask_ai(prompt, retries=1):
     """Gemini çağrısı: günlük kota hatasında tekrar deneme yapmaz."""
-
     if client is None:
         raise RuntimeError(
-            "Gemini bağlantısı kurulamadı. "
-            "Streamlit Secrets içindeki GEMINI_API_KEY ayarını kontrol edin."
+            "Gemini bağlantısı kurulamadı. Streamlit Secrets içindeki GEMINI_API_KEY ayarını kontrol edin."
         )
 
     last_exception = None
@@ -184,41 +209,25 @@ def ask_ai(prompt, retries=1):
             last_exception = exc
             error_text = str(exc).lower()
 
-            # Günlük ücretsiz kota dolduysa tekrar istek gönderme.
-            if (
-                "429" in error_text
-                or "resource_exhausted" in error_text
-                or "quota" in error_text
-            ):
-
+            # Günlük ücretsiz kota dolduysa tekrar istek göndermek kotayı yenilemez.
+            if "429" in error_text or "resource_exhausted" in error_text or "quota" in error_text:
                 if any(term in error_text for term in [
-                    "per day",
-                    "perday",
-                    "requestsperday",
-                    "free_tier_requests",
-                    "daily"
+                    "per day", "perday", "requestsperday", "free_tier_requests", "daily"
                 ]):
                     raise RuntimeError(
                         "Günlük Gemini API ücretsiz kullanım kotası dolmuş. "
-                        "Bu nedenle yeni yanıt üretilemedi. "
-                        "Kota Google AI Studio'da yenilendiğinde yeniden deneyin. "
-                        "Kararınız bu hata nedeniyle simülasyon geçmişine eklenmedi."
+                        "Bu nedenle yeni yanıt üretilemedi. Kota Google AI Studio'da yenilendiğinde "
+                        "yeniden deneyin. Kararınız bu hata nedeniyle simülasyon geçmişine eklenmedi."
                     ) from exc
 
                 raise RuntimeError(
-                    "Gemini API istek sınırına ulaşıldı. "
-                    "Birkaç dakika bekleyip yeniden deneyin. "
+                    "Gemini API istek sınırına ulaşıldı. Birkaç dakika bekleyip yeniden deneyin. "
                     "Kararınız bu hata nedeniyle simülasyon geçmişine eklenmedi."
                 ) from exc
 
-            # Yalnızca geçici sunucu/ağ hatalarında yeniden dene.
+            # Yalnızca geçici sunucu/ağ hatalarında bir kez kısa bekleme uygulanır.
             transient = any(term in error_text for term in [
-                "503",
-                "500",
-                "unavailable",
-                "timeout",
-                "timed out",
-                "connection reset"
+                "503", "500", "unavailable", "timeout", "timed out", "connection reset"
             ])
 
             if not transient or attempt >= retries:
@@ -229,10 +238,8 @@ def ask_ai(prompt, retries=1):
     raise RuntimeError(f"Gemini yanıtı alınamadı: {last_exception}")
 
 
-# -------------------- KRİZ HAFIZASI --------------------
 def extract_state_block(answer):
     """İç içe JSON nesnelerini bozmadan durum bloğunu ayıklar."""
-
     start_tag = "<APIKRIZ_STATE>"
     end_tag = "</APIKRIZ_STATE>"
 
@@ -251,11 +258,7 @@ def extract_state_block(answer):
 
     try:
         payload = json.loads(raw_json)
-
-        clean_answer = (
-            answer[:start] + answer[end + len(end_tag):]
-        ).strip()
-
+        clean_answer = (answer[:start] + answer[end + len(end_tag):]).strip()
         return clean_answer, payload
 
     except (json.JSONDecodeError, TypeError):
@@ -263,90 +266,181 @@ def extract_state_block(answer):
 
 
 def apply_state_update(payload):
+    """
+    Modelden gelen güncellemeleri doğrular.
+    Olay kayıtlarını silip baştan yazmaz; mevcut kayıtları birleştirir.
+    Sayısal kaynaklar yalnızca miktar + birim + kanıt birlikte verilirse güncellenir.
+    """
     if not isinstance(payload, dict):
-        return
+        return False
 
+    current = st.session_state.issues
+    by_title = {normalize_title(x.get("title")): x for x in current}
     incoming_issues = payload.get("issues")
 
     if isinstance(incoming_issues, list):
-        normalized = []
-
         for item in incoming_issues[:40]:
-
-            if not isinstance(item, dict) or not item.get("title"):
+            if not isinstance(item, dict) or not str(item.get("title", "")).strip():
                 continue
+
+            title = str(item["title"]).strip()[:160]
+            key = normalize_title(title)
 
             status = item.get("status", "Açık")
 
-            if status not in [
-                "Açık",
-                "Müdahale ediliyor",
-                "Çözüldü"
-            ]:
+            if status not in ["Açık", "Müdahale ediliyor", "Çözüldü"]:
                 status = "Açık"
 
-            normalized.append({
-                "title": str(item["title"])[:160],
-                "status": status,
-                "latest_update": str(
-                    item.get("latest_update", "Güncelleme yok")
-                )[:500],
-                "source": str(
-                    item.get("source", "Simülasyon")
-                )[:100]
-            })
+            update_text = str(item.get("latest_update", "Güncelleme yok")).strip()[:500]
+            source = str(item.get("source", "Simülasyon raporu")).strip()[:100]
+            existing = by_title.get(key)
 
-        st.session_state.issues = normalized
+            if existing:
+                # Çözülmüş olay, açık bir gerekçe olmadan yeniden açılamaz.
+                if existing.get("status") == "Çözüldü" and status != "Çözüldü":
+                    reason = str(item.get("reopened_reason", "")).strip()
+
+                    if len(reason) < 25:
+                        status = "Çözüldü"
+                        update_text = (
+                            "Olay çözülmüş olarak korundu. Yeniden açılması için "
+                            "açık ve gerekçeli yeni kanıt gereklidir. " + update_text
+                        )[:500]
+
+                existing.update({
+                    "status": status,
+                    "latest_update": update_text,
+                    "source": source,
+                    "updated_turn": st.session_state.decision_count
+                })
+
+            else:
+                record = {
+                    "issue_id": f"OLAY-{len(current) + 1:03d}",
+                    "title": title,
+                    "status": status,
+                    "latest_update": update_text,
+                    "source": source,
+                    "created_turn": st.session_state.decision_count,
+                    "updated_turn": st.session_state.decision_count
+                }
+
+                current.append(record)
+                by_title[key] = record
 
     incoming_resources = payload.get("resources")
 
     if isinstance(incoming_resources, dict):
-
-        allowed = [
-            "personel",
-            "yatak",
-            "ekipman",
-            "sarf_malzeme",
-            "not"
-        ]
+        allowed = ["personel", "yatak", "ekipman", "sarf_malzeme", "not"]
 
         for key in allowed:
+            value = incoming_resources.get(key)
+
+            if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+                st.session_state.resources[key] = str(value)[:500]
+
+    # Sayısal kaynak anlık görüntüleri: kanıt zorunlu, bilinmeyen değer değiştirilmez.
+    snapshot = payload.get("resource_snapshot")
+
+    if isinstance(snapshot, dict):
+        for key in ["personel", "yatak", "sedye", "ekipman", "sarf_malzeme"]:
+            item = snapshot.get(key)
+
+            if not isinstance(item, dict):
+                continue
+
+            quantity = item.get("quantity")
+            unit = str(item.get("unit", "")).strip()[:30]
+            evidence = str(item.get("evidence", "")).strip()[:300]
 
             if (
-                key in incoming_resources
-                and isinstance(
-                    incoming_resources[key],
-                    (str, int, float)
-                )
+                isinstance(quantity, int)
+                and not isinstance(quantity, bool)
+                and quantity >= 0
+                and unit
+                and len(evidence) >= 12
             ):
-                st.session_state.resources[key] = str(
-                    incoming_resources[key]
-                )[:500]
+                st.session_state.resource_ledger[key] = {
+                    "quantity": quantity,
+                    "unit": unit,
+                    "evidence": evidence,
+                    "updated_turn": st.session_state.decision_count
+                }
+
+    # Değişim kayıtları: yalnızca açık kanıtla ve bilinen bakiye varsa hesaplanır.
+    changes = payload.get("resource_changes")
+
+    if isinstance(changes, list):
+        for item in changes[:20]:
+            if not isinstance(item, dict):
+                continue
+
+            key = item.get("resource")
+            delta = item.get("delta")
+            evidence = str(item.get("evidence", "")).strip()[:300]
+            reason = str(item.get("reason", "")).strip()[:160]
+
+            if (
+                key not in ["personel", "yatak", "sedye", "ekipman", "sarf_malzeme"]
+                or not isinstance(delta, int)
+                or isinstance(delta, bool)
+                or not evidence
+                or len(evidence) < 12
+            ):
+                continue
+
+            balance = st.session_state.resource_ledger[key]
+            current_qty = balance.get("quantity")
+
+            if not isinstance(current_qty, int):
+                # Başlangıç miktarı bilinmiyorsa hareket kaydedilir ama bakiye uydurulmaz.
+                st.session_state.resource_audit.append({
+                    "resource": key,
+                    "delta": delta,
+                    "reason": reason,
+                    "evidence": evidence,
+                    "balance": "Başlangıç miktarı bilinmiyor",
+                    "turn": st.session_state.decision_count
+                })
+                continue
+
+            new_qty = current_qty + delta
+
+            if new_qty < 0:
+                # Negatif bakiye oluşturacak hareket reddedilir.
+                continue
+
+            balance["quantity"] = new_qty
+            balance["evidence"] = evidence
+            balance["updated_turn"] = st.session_state.decision_count
+
+            st.session_state.resource_audit.append({
+                "resource": key,
+                "delta": delta,
+                "reason": reason,
+                "evidence": evidence,
+                "balance": new_qty,
+                "turn": st.session_state.decision_count
+            })
+
+    st.session_state.resource_audit = st.session_state.resource_audit[-100:]
+    return True
 
 
 # -------------------- BAŞLIK --------------------
+st.markdown('<div class="main-title">🏥 APIkriz</div>', unsafe_allow_html=True)
+
 st.markdown(
-    '<div class="main-title">🏥 APIkriz</div>',
+    '<div class="subtitle">Akıllı Yapay Zekâ Destekli Dijital Sağlık Kriz Yönetimi Platformu</div>',
     unsafe_allow_html=True
 )
 
-st.markdown(
-    '<div class="subtitle">'
-    'Akıllı Yapay Zekâ Destekli Dijital Sağlık Kriz Yönetimi Platformu'
-    '</div>',
-    unsafe_allow_html=True
-)
-
-st.caption(
-    "Sürüm 2.2 | Kota Kontrollü ve Optimize Edilmiş Kriz Hafızası"
-)
-
+st.caption("Sürüm 2.3 | Denetimli Kriz Hafızası ve Kaynak Kayıt Defteri")
 st.divider()
 
 
 # -------------------- YAN PANEL --------------------
 with st.sidebar:
-
     st.header("🏥 APIkriz Paneli")
     st.caption("Eğitim ve Simülasyon Merkezi")
     st.divider()
@@ -354,7 +448,6 @@ with st.sidebar:
     st.subheader("Öğrenci Profili")
 
     if not st.session_state.started:
-
         st.session_state.student_name = st.text_input(
             "Ad Soyad",
             value=st.session_state.student_name
@@ -369,12 +462,7 @@ with st.sidebar:
         ]
 
         current_department = st.session_state.student_department
-
-        index = (
-            departments.index(current_department)
-            if current_department in departments
-            else 0
-        )
+        index = departments.index(current_department) if current_department in departments else 0
 
         st.session_state.student_department = st.selectbox(
             "Bölüm",
@@ -383,15 +471,10 @@ with st.sidebar:
         )
 
     else:
-
-        st.write(
-            st.session_state.student_name or "Öğrenci"
-        )
-
+        st.write(st.session_state.student_name or "Öğrenci")
         st.caption(st.session_state.student_department)
 
     st.divider()
-
     st.subheader("Kriz Senaryoları")
 
     selected = st.selectbox(
@@ -401,7 +484,6 @@ with st.sidebar:
     )
 
     st.divider()
-
     st.subheader("Eğitim Modülleri")
 
     for module in [
@@ -430,17 +512,10 @@ with col1:
     )
 
 with col2:
-    st.metric(
-        "Verilen Kararlar",
-        st.session_state.decision_count
-    )
+    st.metric("Verilen Kararlar", st.session_state.decision_count)
 
 with col3:
-    st.metric(
-        "Kriz Senaryosu",
-        st.session_state.scenario or selected
-    )
-
+    st.metric("Kriz Senaryosu", st.session_state.scenario or selected)
 
 st.markdown("""
 <div class="card">
@@ -455,29 +530,17 @@ takip edilmesine yardımcı olacaktır.
 
 # -------------------- SİMÜLASYON BAŞLATMA --------------------
 if not st.session_state.started:
-
     st.subheader("Yeni Eğitim Simülasyonu")
     st.warning(SCENARIOS[selected])
 
-    if st.button(
-        "🚀 Simülasyonu Başlat",
-        type="primary",
-        use_container_width=True
-    ):
-
+    if st.button("🚀 Simülasyonu Başlat", type="primary", use_container_width=True):
         if not st.session_state.student_name.strip():
-
             st.warning("Lütfen öğrenci adını giriniz.")
 
         elif client is None:
-
-            st.error(
-                "Yapay zekâ bağlantısı bulunamadı. "
-                "GEMINI_API_KEY ayarını kontrol edin."
-            )
+            st.error("Yapay zekâ bağlantısı bulunamadı. GEMINI_API_KEY ayarını kontrol edin.")
 
         else:
-
             st.session_state.started = True
             st.session_state.evaluated = False
             st.session_state.scenario = selected
@@ -486,6 +549,8 @@ if not st.session_state.started:
             st.session_state.decision_history = []
             st.session_state.issues = []
             st.session_state.resources = fresh_resources()
+            st.session_state.resource_ledger = fresh_resource_ledger()
+            st.session_state.resource_audit = []
 
             opening = f"""
 Sayın {st.session_state.student_name},
@@ -508,53 +573,38 @@ Kriz koordinatörünüz olarak ilk gelişmeleri aktaracağım.
 
 # -------------------- KRİZ MOTORU --------------------
 if st.session_state.started:
-
     st.divider()
-
     st.subheader("📡 Canlı Kriz Koordinasyon Merkezi")
 
-    st.success(
-        "Simülasyon aktif. Kriz koordinatörü bağlantıda."
-    )
+    st.success("Simülasyon aktif. Kriz koordinatörü bağlantıda.")
 
     st.progress(
         min(st.session_state.decision_count / 8, 1.0),
         text=f"Karar aşaması: {st.session_state.decision_count} / 8"
     )
 
-    st.caption(
-        "Sekiz karar aşaması önerilen eğitim hedefidir; "
-        "simülasyon daha erken tamamlanabilir."
-    )
+    st.caption("Sekiz karar aşaması önerilen eğitim hedefidir; simülasyon daha erken tamamlanabilir.")
 
     for message in st.session_state.messages:
-
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
 
     if not st.session_state.evaluated:
-
         user_input = st.chat_input(
             "Yönetim kararınızı ve operasyonel talimatlarınızı yazın..."
         )
 
         if user_input:
-
             if len(user_input.strip()) < 10:
-
-                st.warning(
-                    "Lütfen kararınızı en az 10 karakterle daha ayrıntılı açıklayın."
-                )
+                st.warning("Lütfen kararınızı en az 10 karakterle daha ayrıntılı açıklayın.")
 
             else:
-
                 st.session_state.messages.append({
                     "role": "user",
                     "content": user_input
                 })
 
                 st.session_state.decision_count += 1
-
                 history = build_history()
 
                 prompt = f"""
@@ -578,8 +628,11 @@ GÖREV:
 Önceki olayları ve karar sonuçlarını tutarlı biçimde takip et.
 Çözülmüş bir olayı gerekçe olmadan yeniden açma.
 Uygulanmamış kararı uygulanmış kabul etme.
-Yeni personel, yatak, ekipman veya sarf kaynağı yaratma; kaynak değişikliğini
-yalnızca simülasyon içinde açıkça gerçekleşmiş bir gelişme olarak kaydet.
+Yeni personel, yatak, ekipman veya sarf kaynağı yaratma.
+Bir kaynağın sayısal miktarını yalnızca bu simülasyon raporunda açıkça bildirilen
+miktara dayanarak yaz. Belirsizse quantity değerini null bırak.
+Önceki olayları listeden silme; aynı olayın başlığını koruyup güncelle.
+Çözülmüş olayı ancak yeni ve açık bir gelişme varsa reopened_reason alanıyla yeniden aç.
 Öğrencinin her kararını başarılı kabul etme.
 Gerçek tıbbi tedavi talimatı verme; klinik kararları yetkili sağlık personeline bırak.
 Birim sorumlularını gereksiz yere fiziksel toplantıya çağırarak sahada boşluk yaratma.
@@ -602,8 +655,7 @@ JSON geçerli olmalı. Yalnızca mevcut ve yeni olayları listele. Her olayda ti
 status (Açık / Müdahale ediliyor / Çözüldü), latest_update ve source alanları olsun.
 Kaynak alanlarında personel, yatak, ekipman, sarf_malzeme ve not alanlarını kullan.
 Bilinmeyen kaynak miktarlarını uydurma; "Bilinmiyor" yaz.
-
-Durum bloğu biçimi:
+Durum bloğu biçimi (tüm anahtarları koru; bilinmeyen miktarda quantity=null kullan):
 
 <APIKRIZ_STATE>
 {{
@@ -611,37 +663,46 @@ Durum bloğu biçimi:
     {{
       "title": "Olay başlığı",
       "status": "Açık",
-      "latest_update": "Son doğrulanmış gelişme",
-      "source": "Simülasyon"
+      "latest_update": "Son raporda açıkça bildirilen gelişme",
+      "source": "Simülasyon raporu",
+      "reopened_reason": ""
     }}
   ],
   "resources": {{
-    "personel": "Bilinen durum",
-    "yatak": "Bilinen durum",
-    "ekipman": "Bilinen durum",
-    "sarf_malzeme": "Bilinen durum",
+    "personel": "Metinsel durum",
+    "yatak": "Metinsel durum",
+    "ekipman": "Metinsel durum",
+    "sarf_malzeme": "Metinsel durum",
     "not": "Belirsizlikler"
-  }}
+  }},
+  "resource_snapshot": {{
+    "personel": {{"quantity": null, "unit": "kişi", "evidence": ""}},
+    "yatak": {{"quantity": null, "unit": "adet", "evidence": ""}},
+    "sedye": {{"quantity": null, "unit": "adet", "evidence": ""}},
+    "ekipman": {{"quantity": null, "unit": "adet", "evidence": ""}},
+    "sarf_malzeme": {{"quantity": null, "unit": "adet", "evidence": ""}}
+  }},
+  "resource_changes": [
+    {{"resource": "sedye", "delta": 0, "reason": "Hareket açıklaması", "evidence": "Rapor içindeki açık dayanak"}}
+  ]
 }}
 </APIKRIZ_STATE>
+
+resource_changes yalnızca bu turda gerçekleştiği açıkça raporlanan net değişimleri içerir.
+Aynı değişimi sonraki turlarda tekrar kaydetme. Miktar veya kanıt kesin değilse
+resource_changes listesine ekleme. Delta pozitif artış, negatif azalıştır.
 """
 
                 try:
-
-                    with st.spinner(
-                        "Kriz koordinatörü kararınızı analiz ediyor..."
-                    ):
-
+                    with st.spinner("Kriz koordinatörü kararınızı analiz ediyor..."):
                         answer = ask_ai(prompt)
 
                     visible_answer, state_payload = extract_state_block(answer)
 
-                    if state_payload:
-
+                    if isinstance(state_payload, dict):
                         apply_state_update(state_payload)
 
                     else:
-
                         st.session_state.last_error = (
                             "Bu turda yapılandırılmış hafıza güncellemesi alınamadı. "
                             "Sohbet yanıtı kaydedildi; önceki hafıza kayıtları korundu."
@@ -653,88 +714,70 @@ Durum bloğu biçimi:
                     })
 
                     st.session_state.decision_history.append({
+                        "decision_id": f"KARAR-{st.session_state.decision_count:03d}",
                         "decision": user_input,
                         "response": visible_answer,
                         "time": datetime.now().strftime("%H:%M"),
-                        "state_updated": bool(state_payload)
+                        "state_updated": isinstance(state_payload, dict)
                     })
 
                     st.session_state.last_error = (
                         st.session_state.last_error
-                        if not state_payload
+                        if not isinstance(state_payload, dict)
                         else None
                     )
 
                     st.rerun()
 
                 except Exception as exc:
-
                     st.session_state.messages.pop()
-
                     st.session_state.decision_count = max(
                         0,
                         st.session_state.decision_count - 1
                     )
-
                     st.session_state.last_error = str(exc)
-
-                    st.error(
-                        f"Yanıt oluşturulamadı: {exc}"
-                    )
+                    st.error(f"Yanıt oluşturulamadı: {exc}")
 
     if st.session_state.last_error:
         st.warning(st.session_state.last_error)
 
-
     # -------------------- YAPILANDIRILMIŞ HAFIZA --------------------
     st.divider()
-
     st.subheader("🧠 Yapılandırılmış Kriz Hafızası")
 
     st.caption(
-        "Bu kayıtlar mevcut Streamlit oturumu boyunca tutulur; "
-        "kalıcı veritabanı değildir."
+        "Kayıtlar bu Streamlit oturumu boyunca tutulur; kalıcı veritabanı değildir. "
+        "Sayısal kaynaklar simülasyon raporlarına dayalıdır, gerçek hastane envanteri değildir."
     )
 
-    tab1, tab2 = st.tabs([
-        "Kriz Olayları",
-        "Kaynak Durumu"
-    ])
+    tab1, tab2 = st.tabs(["Kriz Olayları", "Kaynak Durumu"])
 
     with tab1:
-
         if st.session_state.issues:
-
             for issue in st.session_state.issues:
-
                 with st.container(border=True):
-
                     st.markdown(
-                        f"**{issue['title']}**"
+                        f"**{issue.get('issue_id', 'OLAY')} · {issue['title']}**"
                     )
 
                     status = issue["status"]
 
                     if status == "Çözüldü":
                         st.success(status)
-
                     elif status == "Müdahale ediliyor":
                         st.warning(status)
-
                     else:
                         st.error(status)
 
                     st.write(issue["latest_update"])
 
         else:
-
             st.info(
                 "Henüz yapılandırılmış kriz olayı kaydı oluşmadı. "
                 "İlk karar yanıtından sonra güncellenecektir."
             )
 
     with tab2:
-
         for label, key in [
             ("Personel", "personel"),
             ("Yatak", "yatak"),
@@ -742,25 +785,51 @@ Durum bloğu biçimi:
             ("Sarf malzeme", "sarf_malzeme"),
             ("Notlar", "not")
         ]:
-
             st.markdown(
-                f"**{label}:** "
-                f"{st.session_state.resources.get(key, 'Bilinmiyor')}"
+                f"**{label}:** {st.session_state.resources.get(key, 'Bilinmiyor')}"
             )
 
+        st.markdown("#### Sayısal Kaynak Defteri")
+        st.caption(
+            "Miktarlar yalnızca simülasyon raporunda açık dayanak bulunduğunda kaydedilir."
+        )
+
+        for key, label in [
+            ("personel", "Personel"),
+            ("yatak", "Yatak"),
+            ("sedye", "Sedye"),
+            ("ekipman", "Ekipman"),
+            ("sarf_malzeme", "Sarf malzeme")
+        ]:
+            entry = st.session_state.resource_ledger.get(key, {})
+            qty = entry.get("quantity")
+
+            if qty is None:
+                st.write(f"**{label}:** Sayısal miktar henüz doğrulanmadı")
+            else:
+                st.write(f"**{label}:** {qty} {entry.get('unit', '')}")
+                st.caption(f"Dayanak: {entry.get('evidence', '')}")
+
+        if st.session_state.resource_audit:
+            with st.expander("Kaynak hareket kayıtları"):
+                for event in reversed(st.session_state.resource_audit[-20:]):
+                    st.write(
+                        f"Tur {event['turn']} · {event['resource']} · "
+                        f"Değişim: {event['delta']:+} · Bakiye: {event['balance']}"
+                    )
+                    st.caption(
+                        f"{event['reason']} | Dayanak: {event['evidence']}"
+                    )
 
     # -------------------- KARAR GEÇMİŞİ --------------------
     with st.expander("📋 Yönetim Kararları Geçmişi"):
-
         if st.session_state.decision_history:
-
             for index, item in enumerate(
                 st.session_state.decision_history,
                 start=1
             ):
-
                 st.markdown(
-                    f"**Karar {index} - {item['time']}**"
+                    f"**{item.get('decision_id', f'KARAR-{index:03d}')} - {item['time']}**"
                 )
 
                 st.write(item["decision"])
@@ -774,13 +843,10 @@ Durum bloğu biçimi:
                 st.divider()
 
         else:
-
             st.info("Henüz yönetim kararı verilmedi.")
-
 
     # -------------------- PERFORMANS DEĞERLENDİRME --------------------
     st.divider()
-
     st.subheader("🎓 Öğrenci Performans Değerlendirmesi")
 
     st.write(
@@ -800,53 +866,38 @@ Durum bloğu biçimi:
         st.write(f"• {criterion}: %{weight}")
 
     if not st.session_state.evaluated:
-
         if st.button(
             "🏆 Simülasyonu Bitir ve Değerlendir",
             type="primary",
             use_container_width=True
         ):
-
             decisions = get_decisions()
 
             if len(decisions) < 2:
-
                 st.warning(
                     "Değerlendirme için en az iki yönetim kararı vermelisiniz."
                 )
 
             else:
-
                 evaluation_prompt = f"""
 Sen sağlık yönetimi ve kriz yönetimi alanında akademik değerlendiricisin.
-
 Öğrenci: {st.session_state.student_name}
 Bölüm: {st.session_state.student_department}
 Senaryo: {st.session_state.scenario}
 
-KONUŞMA GEÇMİŞİ:
-{build_history()}
+TÜM YÖNETİM KARARLARI VE GERİ BİLDİRİMLERİ:
+{full_decision_record()}
 
 YAPILANDIRILMIŞ KRİZ HAFIZASI:
 {state_summary()}
 
 Öğrenciyi şu ağırlıklarla 100 üzerinden değerlendir:
-
-Kriz Yönetimi %25
-Karar Verme %20
-Liderlik %15
-İnsan Kaynakları Yönetimi %15
-Kurumsal İletişim %10
-Kaynak Yönetimi %15
-
-Ağırlıklı toplamı hesapla.
-Puanları yalnızca öğrencinin gerçekten verdiği kararlara dayandır.
-Simülasyonun kurgusal sonuçlarını öğrencinin doğrudan başarısı sayma.
-
+Kriz Yönetimi %25, Karar Verme %20, Liderlik %15,
+İnsan Kaynakları Yönetimi %15, Kurumsal İletişim %10, Kaynak Yönetimi %15.
+Ağırlıklı toplamı hesapla. Puanları yalnızca öğrencinin gerçekten verdiği kararlara
+dayandır. Simülasyonun kurgusal sonuçlarını öğrencinin doğrudan başarısı sayma.
 Her alan için puan, gerekçe, güçlü yön ve gelişim alanı yaz.
-
 Rapor başlıkları:
-
 # APIKRIZ ÖĞRENCİ BAŞARI KARNESİ
 ## 1. Öğrenci Bilgileri
 ## 2. Genel Başarı Puanı
@@ -858,44 +909,27 @@ Rapor başlıkları:
 ## 8. Alternatif Yönetim Önerileri
 ## 9. Akademik Eğitmen Görüşü
 ## 10. Genel Sonuç
-
 Türkçe yaz. Rapor eğitim amaçlıdır.
 """
 
                 try:
-
-                    with st.spinner(
-                        "Başarı karneniz hazırlanıyor..."
-                    ):
-
+                    with st.spinner("Başarı karneniz hazırlanıyor..."):
                         report = ask_ai(evaluation_prompt)
 
                     st.session_state.report = report
                     st.session_state.evaluated = True
-
                     st.rerun()
 
                 except Exception as exc:
-
-                    st.error(
-                        f"Değerlendirme oluşturulamadı: {exc}"
-                    )
+                    st.error(f"Değerlendirme oluşturulamadı: {exc}")
 
 
 # -------------------- BAŞARI KARNESİ --------------------
 if st.session_state.report:
-
     st.divider()
-
     st.header("🏆 APIkriz Öğrenci Başarı Karnesi")
-
-    st.success(
-        "Simülasyon tamamlandı. Performans raporunuz hazır."
-    )
-
-    st.markdown(
-        st.session_state.report
-    )
+    st.success("Simülasyon tamamlandı. Performans raporunuz hazır.")
+    st.markdown(st.session_state.report)
 
     st.download_button(
         label="📥 Başarı Karnesini İndir",
@@ -908,24 +942,17 @@ if st.session_state.report:
 
 # -------------------- YENİ SİMÜLASYON --------------------
 if st.session_state.started:
-
     st.divider()
 
-    if st.button(
-        "🔄 Yeni Simülasyon Başlat",
-        use_container_width=True
-    ):
-
+    if st.button("🔄 Yeni Simülasyon Başlat", use_container_width=True):
         reset_simulation()
         st.rerun()
 
 
 st.divider()
-
 st.caption(
-    "APIkriz © 2026 | Akıllı Dijital Sağlık Kriz Yönetimi Platformu | Sürüm 2.2"
+    "APIkriz © 2026 | Akıllı Dijital Sağlık Kriz Yönetimi Platformu | Sürüm 2.3"
 )
-
 st.caption(
     "Eğitim ve simülasyon amaçlıdır. Gerçek klinik kararların yerini almaz."
 ) 
