@@ -325,7 +325,8 @@ def classify_message(message):
 # GEMINI İSTEĞİ
 # =========================================================
 
-def ask_ai(prompt, retries=1):
+
+def ask_ai(prompt, retries=3):
     if client is None:
         raise RuntimeError(
             "Gemini bağlantısı kurulamadı. "
@@ -352,36 +353,38 @@ def ask_ai(prompt, retries=1):
             last_exception = exc
             error_text = str(exc).lower()
 
-            if (
-                "429" in error_text
-                or "resource_exhausted" in error_text
-                or "quota" in error_text
-            ):
+            if any(term in error_text for term in [
+                "429", "resource_exhausted", "quota"
+            ]):
                 if any(term in error_text for term in [
                     "per day", "perday", "requestsperday",
                     "free_tier_requests", "daily"
                 ]):
                     raise RuntimeError(
-                        "Günlük Gemini ücretsiz kullanım kotası dolmuş. "
+                        "Gemini günlük ücretsiz kullanım kotası dolmuş. "
                         "Kota yenilendiğinde tekrar deneyebilirsiniz."
                     ) from exc
 
                 raise RuntimeError(
                     "Gemini API istek sınırına ulaşıldı. "
-                    "Birkaç dakika bekleyip tekrar deneyin."
+                    "Bir süre bekleyip tekrar deneyin."
                 ) from exc
 
             transient = any(term in error_text for term in [
                 "503", "500", "unavailable", "timeout",
-                "timed out", "connection reset"
+                "timed out", "connection reset",
+                "deadline_exceeded", "502", "504"
             ])
 
             if not transient or attempt >= retries:
                 break
 
-            time.sleep(2)
+            # Üstel bekleme: 2, 4 ve 8 saniye
+            time.sleep(2 ** (attempt + 1))
 
-    raise RuntimeError(f"Gemini yanıtı alınamadı: {last_exception}")
+    raise RuntimeError(
+        f"Gemini yanıtı alınamadı: {last_exception}"
+    )
 
 
 # =========================================================
