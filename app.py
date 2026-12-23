@@ -8,7 +8,7 @@ import hashlib
 from copy import deepcopy
 
 # =========================================================
-# APIKRIZ 2.4.2
+# APIKRIZ 2.4.3
 # Karar Takibi | Kriz Hafızası | Kaynak Kontrolü
 # Zorluk Seviyeleri | Başarı Karnesi | JSON Kayıt
 # Geliştirilmiş Gemini Hata Yönetimi
@@ -178,6 +178,28 @@ def fresh_resource_ledger():
     }
 
 
+def fresh_metrics():
+    return {
+        "patient_total": None, "wait_green_min": None, "wait_yellow_min": None,
+        "red_patients": None, "beds_total": None, "beds_occupied": None,
+        "beds_available": None, "stretchers_total": None,
+        "stretchers_occupied": None, "stretchers_available": None,
+        "clinical_staff_active": None, "security_staff_active": None,
+        "on_call_active": None, "on_call_resting": None,
+        "evidence": "", "updated_turn": 0
+    }
+
+
+def fresh_staffing_ledger():
+    return {
+        "clinical_staff": {"quantity": None, "evidence": ""},
+        "security_staff": {"quantity": None, "evidence": ""},
+        "on_call_active": {"quantity": None, "evidence": ""},
+        "on_call_resting": {"quantity": None, "evidence": ""}
+    }
+
+
+
 DEFAULTS = {
     "started": False,
     "evaluated": False,
@@ -197,7 +219,16 @@ DEFAULTS = {
     "issue_counter": 0,
     "last_error": None,
     "turn_busy": False,
-    "simulation_id": None
+    "simulation_id": None,
+    "baseline_metrics": None,
+    "current_metrics": fresh_metrics(),
+    "staffing_ledger": fresh_staffing_ledger(),
+    "dof_actions": [],
+    "aar_record": {"status": "Planlanmadı", "date": "", "participants": [], "findings": [], "owner": ""},
+    "open_risks": [],
+    "closure_requested": False,
+    "closure_approved": False,
+    "closure_note": ""
 }
 
 
@@ -290,7 +321,133 @@ SON KAYNAK HAREKETLERİ:
 
 ÖĞRENCİNİN ÖNCEKİ KARARLARI:
 {full_decision_record()}
+
+OPERASYONEL GÖSTERGELER, PERSONEL AYRIMI, DÖF VE KAPANIŞ:
+{json.dumps(operational_summary(), ensure_ascii=False, indent=2)}
 """
+
+
+def _valid_nonnegative_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def update_operational_register(payload):
+    if not isinstance(payload, dict):
+        return
+
+    metrics = payload.get("operational_metrics")
+    if isinstance(metrics, dict):
+        numeric_keys = [
+            "patient_total", "wait_green_min", "wait_yellow_min", "red_patients",
+            "beds_total", "beds_occupied", "beds_available", "stretchers_total",
+            "stretchers_occupied", "stretchers_available", "clinical_staff_active",
+            "security_staff_active", "on_call_active", "on_call_resting"
+        ]
+        current = dict(st.session_state.current_metrics)
+        changed = False
+        for key in numeric_keys:
+            value = metrics.get(key)
+            if _valid_nonnegative_int(value):
+                current[key] = value
+                changed = True
+        evidence = str(metrics.get("evidence", "")).strip()[:500]
+        if evidence:
+            current["evidence"] = evidence
+        if changed:
+            current["updated_turn"] = st.session_state.decision_count
+            st.session_state.current_metrics = current
+            if st.session_state.baseline_metrics is None:
+                st.session_state.baseline_metrics = fresh_metrics()
+            baseline = dict(st.session_state.baseline_metrics)
+            for key in numeric_keys:
+                if baseline.get(key) is None and current.get(key) is not None:
+                    baseline[key] = current[key]
+            if not baseline.get("evidence") and evidence:
+                baseline["evidence"] = evidence
+            st.session_state.baseline_metrics = baseline
+
+    staffing = payload.get("staffing_breakdown")
+    if isinstance(staffing, dict):
+        for key in st.session_state.staffing_ledger:
+            item = staffing.get(key)
+            if isinstance(item, dict):
+                qty = item.get("quantity")
+                evidence = str(item.get("evidence", "")).strip()[:300]
+                if _valid_nonnegative_int(qty) and len(evidence) >= 8:
+                    st.session_state.staffing_ledger[key] = {
+                        "quantity": qty, "evidence": evidence
+                    }
+
+    incoming_dof = payload.get("dof_actions")
+    if isinstance(incoming_dof, list):
+        existing = {x.get("dof_id"): x for x in st.session_state.dof_actions}
+        for item in incoming_dof[:30]:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title", "")).strip()[:180]
+            if not title:
+                continue
+            dof_id = str(item.get("dof_id", "")).strip()[:30]
+            if not dof_id:
+                dof_id = "DOF-" + hashlib.sha256(normalize_title(title).encode()).hexdigest()[:8].upper()
+            status = str(item.get("status", "Planlandı")).strip()
+            if status not in ["Planlandı", "Devam ediyor", "Tamamlandı", "Doğrulandı"]:
+                status = "Planlandı"
+            record = {
+                "dof_id": dof_id, "title": title,
+                "responsible_unit": str(item.get("responsible_unit", "")).strip()[:120],
+                "target_date": str(item.get("target_date", "")).strip()[:40],
+                "status": status,
+                "verification": str(item.get("verification", "")).strip()[:400],
+                "updated_turn": st.session_state.decision_count
+            }
+            if dof_id in existing:
+                old = existing[dof_id]
+                if old.get("status") in ["Tamamlandı", "Doğrulandı"] and status not in ["Tamamlandı", "Doğrulandı"]:
+                    record["status"] = old["status"]
+                old.update(record)
+            else:
+                st.session_state.dof_actions.append(record)
+
+    risks = payload.get("open_risks")
+    if isinstance(risks, list):
+        st.session_state.open_risks = [
+            str(x).strip()[:300] for x in risks[:30] if str(x).strip()
+        ]
+
+    aar = payload.get("aar_record")
+    if isinstance(aar, dict):
+        status = str(aar.get("status", "")).strip()
+        if status in ["Planlanmadı", "Planlandı", "Gerçekleştirildi"]:
+            current_aar = st.session_state.aar_record
+            current_aar["status"] = status
+            current_aar["date"] = str(aar.get("date", "")).strip()[:60]
+            current_aar["participants"] = [
+                str(x)[:100] for x in aar.get("participants", [])[:20]
+            ] if isinstance(aar.get("participants"), list) else []
+            current_aar["findings"] = [
+                str(x)[:300] for x in aar.get("findings", [])[:20]
+            ] if isinstance(aar.get("findings"), list) else []
+            current_aar["owner"] = str(aar.get("owner", "")).strip()[:120]
+
+    closure = payload.get("closure")
+    if isinstance(closure, dict):
+        st.session_state.closure_requested = bool(closure.get("requested", False))
+        st.session_state.closure_note = str(closure.get("note", "")).strip()[:500]
+
+
+def operational_summary():
+    return {
+        "baseline": st.session_state.baseline_metrics or {},
+        "current": st.session_state.current_metrics,
+        "staffing": st.session_state.staffing_ledger,
+        "open_risks": st.session_state.open_risks,
+        "dof_actions": st.session_state.dof_actions,
+        "aar": st.session_state.aar_record,
+        "closure_requested": st.session_state.closure_requested,
+        "closure_approved": st.session_state.closure_approved
+    }
+
 
 
 # =========================================================
@@ -333,7 +490,7 @@ def classify_message(message):
 
 
 # =========================================================
-# GEMINI İSTEĞİ - 2.4.2
+# GEMINI İSTEĞİ - 2.4.3
 # =========================================================
 
 def ask_ai(prompt, retries=3):
@@ -734,6 +891,7 @@ def apply_state_update(payload):
     update_issue_records(payload.get("issues"))
     update_resource_records(payload)
     update_decision_followups(payload)
+    update_operational_register(payload)
 
     return True
 
@@ -744,7 +902,7 @@ def apply_state_update(payload):
 
 def export_simulation():
     data = {
-        "version": "2.4.2",
+        "version": "2.4.3",
         "exported_at": datetime.now().isoformat(),
         "student_name": st.session_state.student_name,
         "student_department": st.session_state.student_department,
@@ -766,7 +924,16 @@ def export_simulation():
         "resource_audit": st.session_state.resource_audit,
         "issue_counter": st.session_state.issue_counter,
         "report": st.session_state.report,
-        "simulation_id": st.session_state.simulation_id
+        "simulation_id": st.session_state.simulation_id,
+        "baseline_metrics": st.session_state.baseline_metrics,
+        "current_metrics": st.session_state.current_metrics,
+        "staffing_ledger": st.session_state.staffing_ledger,
+        "dof_actions": st.session_state.dof_actions,
+        "aar_record": st.session_state.aar_record,
+        "open_risks": st.session_state.open_risks,
+        "closure_requested": st.session_state.closure_requested,
+        "closure_approved": st.session_state.closure_approved,
+        "closure_note": st.session_state.closure_note
     }
 
     return json.dumps(
@@ -786,7 +953,7 @@ def import_simulation(uploaded_file):
             raise ValueError("Kayıt dosyası geçerli değil.")
 
         if data.get("version") not in [
-            "2.3", "2.4", "2.4.1", "2.4.2"
+            "2.3", "2.4", "2.4.1", "2.4.2", "2.4.3"
         ]:
             raise ValueError("Desteklenmeyen kayıt dosyası sürümü.")
 
@@ -809,7 +976,9 @@ def import_simulation(uploaded_file):
             "decision_count", "decision_history", "messages",
             "issues", "resources", "resource_ledger",
             "resource_audit", "issue_counter", "report",
-            "simulation_id"
+            "simulation_id", "baseline_metrics", "current_metrics",
+            "staffing_ledger", "dof_actions", "aar_record", "open_risks",
+            "closure_requested", "closure_approved", "closure_note"
         ]:
             if key in data:
                 st.session_state[key] = data[key]
@@ -953,7 +1122,7 @@ st.markdown(
 )
 
 st.caption(
-    "Sürüm 2.4.2 | Karar Takibi, Kriz Hafızası ve Geliştirilmiş Gemini Hata Yönetimi"
+    "Sürüm 2.4.3 | Karar Takibi, Kriz Hafızası ve Geliştirilmiş Gemini Hata Yönetimi"
 )
 
 st.divider()
@@ -1143,6 +1312,15 @@ if not st.session_state.started:
             st.session_state.resource_ledger = fresh_resource_ledger()
             st.session_state.resource_audit = []
             st.session_state.issue_counter = 0
+            st.session_state.baseline_metrics = None
+            st.session_state.current_metrics = fresh_metrics()
+            st.session_state.staffing_ledger = fresh_staffing_ledger()
+            st.session_state.dof_actions = []
+            st.session_state.aar_record = {"status": "Planlanmadı", "date": "", "participants": [], "findings": [], "owner": ""}
+            st.session_state.open_risks = []
+            st.session_state.closure_requested = False
+            st.session_state.closure_approved = False
+            st.session_state.closure_note = ""
 
             st.session_state.simulation_id = (
                 "APIKRIZ-" +
@@ -1182,7 +1360,10 @@ if st.session_state.started:
     st.divider()
     st.subheader("📡 Canlı Kriz Koordinasyon Merkezi")
 
-    st.success("Simülasyon aktif. Kriz koordinatörü bağlantıda.")
+    if st.session_state.closure_approved:
+        st.success("Kriz resmen kapatıldı. Simülasyon kayıt ve değerlendirme aşamasında.")
+    else:
+        st.success("Simülasyon aktif. Kriz koordinatörü bağlantıda.")
 
     st.progress(
         min(st.session_state.decision_count / 8, 1.0),
@@ -1198,7 +1379,7 @@ if st.session_state.started:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
 
-    if not st.session_state.evaluated:
+    if not st.session_state.evaluated and not st.session_state.closure_approved:
 
         user_input = st.chat_input(
             "Yönetim kararınızı, talimatınızı veya bilgi talebinizi yazın..."
@@ -1317,6 +1498,24 @@ YANITIN SONUNA kullanıcıya gösterilmeyecek bir JSON durum bloğu ekle.
       "reopened_reason": ""
     }}
   ],
+  "operational_metrics": {{
+    "patient_total": null, "wait_green_min": null, "wait_yellow_min": null,
+    "red_patients": null, "beds_total": null, "beds_occupied": null,
+    "beds_available": null, "stretchers_total": null, "stretchers_occupied": null,
+    "stretchers_available": null, "clinical_staff_active": null,
+    "security_staff_active": null, "on_call_active": null, "on_call_resting": null,
+    "evidence": "Bu turdaki raporun kısa dayanağı"
+  }},
+  "staffing_breakdown": {{
+    "clinical_staff": {{"quantity": null, "evidence": ""}},
+    "security_staff": {{"quantity": null, "evidence": ""}},
+    "on_call_active": {{"quantity": null, "evidence": ""}},
+    "on_call_resting": {{"quantity": null, "evidence": ""}}
+  }},
+  "dof_actions": [],
+  "aar_record": {{"status": "Planlanmadı", "date": "", "participants": [], "findings": [], "owner": ""}},
+  "open_risks": [],
+  "closure": {{"requested": false, "note": ""}},
   "resources": {{
     "personel": "Metinsel durum",
     "yatak": "Metinsel durum",
@@ -1357,7 +1556,16 @@ JSON kuralları:
 - Aynı kaynak hareketini sonraki turlarda tekrar gönderme.
 - decision_followups yalnızca mevcut karar geçmişindeki karar numaralarını güncellemeli.
 - Bilgi talebi mesajında yeni bir yönetim kararı kaydı üretme.
-- Uygulanmamış kararı tamamlanmış olarak göster.
+- Uygulanmamış kararı tamamlanmış olarak gösterme.
+- İlk kanıtlı sayısal ölçüm her gösterge için başlangıç referansıdır; başlangıç değerini değiştirme.
+- operational_metrics yalnızca açıkça raporlanan sayıları içersin; bilinmeyenlerde null kullan.
+- Sağlık personeli, güvenlik, aktif icapçı ve dinlenmedeki icapçıyı ayrı kategorilerde tut.
+- Yatak ve sedye toplam, dolu/kullanımda ve boş/hazır değerlerini ayrı ver; aritmetik tutarlılığı kontrol et.
+- DÖF kayıtlarında sorumlu birim, hedef tarih, durum ve doğrulama ölçütü belirt.
+- AAR yapılmadıysa Gerçekleştirildi deme; planlandıysa tarih ve katılımcıları belirt.
+- Açık riskleri open_risks listesinde tut; risk yoksa boş liste ver.
+- closure.requested yalnızca kapanış koşulları sağlanmışsa true olabilir. Model kapanışı onaylayamaz.
+- Zaman bilgisini mevcut simülasyon akışına göre tutarlı kullan.
 """
 
                 try:
@@ -1623,6 +1831,103 @@ JSON kuralları:
 
 
     # =====================================================
+    # OPERASYONEL GÖSTERGELER, DÖF VE KAPANIŞ KONTROLÜ
+    # =====================================================
+
+    st.divider()
+    st.subheader("📊 Operasyonel Gösterge ve Kurumsal Öğrenme Kaydı")
+    baseline = st.session_state.baseline_metrics or {}
+    current = st.session_state.current_metrics or {}
+    metric_labels = [
+        ("patient_total", "Toplam hasta"),
+        ("wait_green_min", "Yeşil alan bekleme (dk)"),
+        ("wait_yellow_min", "Sarı alan bekleme (dk)"),
+        ("red_patients", "Kırmızı alan hasta"),
+        ("beds_available", "Boş/hazır yatak"),
+        ("stretchers_available", "Boş/hazır sedye")
+    ]
+    rows = []
+    for key, label in metric_labels:
+        before, after = baseline.get(key), current.get(key)
+        if before is not None or after is not None:
+            rows.append({
+                "Gösterge": label,
+                "İlk kayıt": before if before is not None else "—",
+                "Son kayıt": after if after is not None else "—"
+            })
+    if rows:
+        st.dataframe(rows, use_container_width=True, hide_index=True)
+        st.caption("İlk kayıt, her gösterge için ilk kanıtlı sayısal değerdir; geriye dönük değiştirilmez.")
+    else:
+        st.info("Henüz doğrulanmış sayısal operasyonel gösterge kaydı bulunmuyor.")
+
+    with st.expander("Personel dağılımı ve kategorik kaynak kaydı"):
+        for key, label in [
+            ("clinical_staff", "Aktif sağlık personeli"),
+            ("security_staff", "Aktif güvenlik"),
+            ("on_call_active", "Görevdeki icapçı"),
+            ("on_call_resting", "Dinlenmedeki icapçı")
+        ]:
+            entry = st.session_state.staffing_ledger.get(key, {})
+            qty = entry.get("quantity")
+            st.write(f"**{label}:** {qty if qty is not None else 'Doğrulanmadı'}")
+            if entry.get("evidence"):
+                st.caption(entry["evidence"])
+
+    with st.expander("Düzeltici ve Önleyici Faaliyetler (DÖF)"):
+        if st.session_state.dof_actions:
+            for item in st.session_state.dof_actions:
+                st.markdown(f"**{item['dof_id']} · {item['title']}**")
+                st.write(
+                    f"Sorumlu: {item.get('responsible_unit') or 'Belirtilmedi'} | "
+                    f"Hedef: {item.get('target_date') or 'Belirtilmedi'} | "
+                    f"Durum: {item.get('status', 'Planlandı')}"
+                )
+                if item.get("verification"):
+                    st.caption("Doğrulama: " + item["verification"])
+        else:
+            st.info("Henüz yapılandırılmış DÖF kaydı bulunmuyor.")
+
+    with st.expander("Olay Sonrası Değerlendirme (AAR)"):
+        aar = st.session_state.aar_record
+        st.write(f"**Durum:** {aar.get('status', 'Planlanmadı')}")
+        st.write(f"**Tarih:** {aar.get('date') or 'Belirtilmedi'}")
+        st.write(f"**Sorumlu:** {aar.get('owner') or 'Belirtilmedi'}")
+        if aar.get("participants"):
+            st.write("**Katılımcılar:** " + ", ".join(aar["participants"]))
+        for finding in aar.get("findings", []):
+            st.write("• " + finding)
+
+    st.subheader("Kriz Kapanış Kontrolü")
+    if st.session_state.open_risks:
+        st.warning("Açık risk kaydı bulunduğu için kriz kapanışı onaylanamaz.")
+        for risk in st.session_state.open_risks:
+            st.write("• " + risk)
+    elif not st.session_state.closure_requested:
+        st.info("Yapay zekâ henüz resmî kapanış talebi oluşturmadı. Kapanış koşullarını doğrulamasını isteyin.")
+    elif not st.session_state.closure_approved:
+        all_issues_closed = all(
+            item.get("status") == "Çözüldü"
+            for item in st.session_state.issues
+        )
+        aar_ready = st.session_state.aar_record.get("status") in [
+            "Planlandı", "Gerçekleştirildi"
+        ]
+        if not all_issues_closed:
+            st.warning("Kriz olaylarının tamamı Çözüldü durumunda değil. Kapanış onayı bekletiliyor.")
+        elif not aar_ready:
+            st.warning("Olay Sonrası Değerlendirme toplantısı en azından planlanmadan kapanış onayı verilemez.")
+        else:
+            st.warning("Kapanış önerildi; nihai onay yöneticiye aittir.")
+            if st.button("Kriz Kapanışını Onayla", type="primary", use_container_width=True):
+                st.session_state.closure_approved = True
+                st.session_state.closure_note = st.session_state.closure_note or "Yönetici tarafından onaylandı."
+                st.rerun()
+    else:
+        st.success("Kriz kapanışı yönetici tarafından onaylandı.")
+        st.caption(st.session_state.closure_note)
+
+    # =====================================================
     # KARAR GEÇMİŞİ
     # =====================================================
 
@@ -1861,7 +2166,7 @@ if st.session_state.started:
 st.divider()
 
 st.caption(
-    "APIkriz © 2026 | Dijital Sağlık Kriz Yönetimi Platformu | Sürüm 2.4.2"
+    "APIkriz © 2026 | Dijital Sağlık Kriz Yönetimi Platformu | Sürüm 2.4.3"
 )
 
 st.caption(
