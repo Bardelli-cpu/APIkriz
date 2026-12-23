@@ -1790,3 +1790,4 @@ st.caption(
 st.caption(
     "Eğitim ve simülasyon amaçlıdır. Gerçek klinik kararların yerini almaz."
 )
+ 
