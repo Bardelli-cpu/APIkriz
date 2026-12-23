@@ -8,9 +8,10 @@ import hashlib
 from copy import deepcopy
 
 # =========================================================
-# APIKRIZ 2.4.1
+# APIKRIZ 2.4.2
 # Karar Takibi | Kriz Hafızası | Kaynak Kontrolü
 # Zorluk Seviyeleri | Başarı Karnesi | JSON Kayıt
+# Geliştirilmiş Gemini Hata Yönetimi
 # =========================================================
 
 st.set_page_config(
@@ -306,7 +307,7 @@ def classify_message(message):
         r"\bne zaman\b", r"\bnasıl\b", r"\bmi\b", r"\bmı\b",
         r"\bmu\b", r"\bmü\b", r"\bbilgi(\s+ver|\s+ist|\s+al)"
     ]
-    # Açıkça emir/talimat bildiren kalıplar, soru sözcüklerinden önce kontrol edilir.
+
     explicit_actions = [
         r"\bgörevlendir\w*\b", r"\bçağır\w*\b", r"\bbaşlat\w*\b",
         r"\buygula\w*\b", r"\baç(?:ılsın|ın|ınsın|alım)?\b",
@@ -314,23 +315,30 @@ def classify_message(message):
         r"\bbildirilsin\b", r"\bhazırlansın\b", r"\byapılsın\b",
         r"\byürütülsün\b", r"\bdevreye\s+al\w*\b",
         r"\böncelik\s+ver\w*\b", r"\btoplantı\s+düzenle\w*\b",
-        r"\bplanla(?:n|nacak|nsın)?\b", r"\bartır\w*\b",
+        r"\bplanla(?:n|nacak|nsın)?\b", r"\bartır\w*",
         r"\bazalt\w*\b", r"\bgüçlendir\w*\b", r"\bsağlansın\b",
         r"\btalimat\s+ver\w*\b", r"\bemrediyorum\b"
     ]
+
     has_action = any(re.search(pattern, text) for pattern in explicit_actions)
     has_question = any(re.search(pattern, text) for pattern in question_patterns)
 
-    if has_action and not (has_question and not re.search(r"\b(derhal|hemen|ivedilikle)\b", text)):
+    if has_action and not (
+        has_question
+        and not re.search(r"\b(derhal|hemen|ivedilikle)\b", text)
+    ):
         return "Yönetim kararı"
+
     return "Bilgi / açıklama"
 
 
 # =========================================================
-# GEMINI İSTEĞİ
+# GEMINI İSTEĞİ - 2.4.2
 # =========================================================
 
-def ask_ai(prompt, retries=1):
+def ask_ai(prompt, retries=3):
+    """Gemini isteğini geçici servis hatalarında artan bekleme ile yineler."""
+
     if client is None:
         raise RuntimeError(
             "Gemini bağlantısı kurulamadı. "
@@ -338,6 +346,7 @@ def ask_ai(prompt, retries=1):
         )
 
     last_exception = None
+    wait_times = [2, 5, 10]
 
     for attempt in range(retries + 1):
         try:
@@ -357,36 +366,71 @@ def ask_ai(prompt, retries=1):
             last_exception = exc
             error_text = str(exc).lower()
 
+            # 429: kota veya istek sınırı
             if (
                 "429" in error_text
                 or "resource_exhausted" in error_text
                 or "quota" in error_text
             ):
-                if any(term in error_text for term in [
-                    "per day", "perday", "requestsperday",
-                    "free_tier_requests", "daily"
-                ]):
+
+                daily_quota = any(term in error_text for term in [
+                    "per day",
+                    "perday",
+                    "requestsperday",
+                    "free_tier_requests",
+                    "daily"
+                ])
+
+                if daily_quota:
                     raise RuntimeError(
-                        "Günlük Gemini ücretsiz kullanım kotası dolmuş. "
+                        "Gemini günlük ücretsiz kullanım kotası dolmuş. "
                         "Kota yenilendiğinde tekrar deneyebilirsiniz."
                     ) from exc
 
+                if attempt < retries:
+                    time.sleep(
+                        wait_times[min(attempt, len(wait_times) - 1)]
+                    )
+                    continue
+
                 raise RuntimeError(
                     "Gemini API istek sınırına ulaşıldı. "
-                    "Birkaç dakika bekleyip tekrar deneyin."
+                    "Bir süre bekleyip tekrar deneyin."
                 ) from exc
 
+            # 500/503 ve geçici bağlantı sorunları
             transient = any(term in error_text for term in [
-                "503", "500", "unavailable", "timeout",
-                "timed out", "connection reset"
+                "503",
+                "500",
+                "unavailable",
+                "high demand",
+                "timeout",
+                "timed out",
+                "connection reset",
+                "internal server error",
+                "service unavailable"
             ])
 
-            if not transient or attempt >= retries:
-                break
+            if transient and attempt < retries:
+                time.sleep(
+                    wait_times[min(attempt, len(wait_times) - 1)]
+                )
+                continue
 
-            time.sleep(2)
+            if transient:
+                raise RuntimeError(
+                    "Gemini sunucuları şu anda yoğun. "
+                    "2, 5 ve 10 saniyelik otomatik yeniden denemeler "
+                    "sonuç vermedi. Birkaç dakika sonra tekrar deneyin."
+                ) from exc
 
-    raise RuntimeError(f"Gemini yanıtı alınamadı: {last_exception}")
+            raise RuntimeError(
+                f"Gemini yanıtı alınamadı: {exc}"
+            ) from exc
+
+    raise RuntimeError(
+        f"Gemini yanıtı alınamadı: {last_exception}"
+    )
 
 
 # =========================================================
@@ -527,7 +571,6 @@ def update_resource_records(payload):
 
     valid_snapshots = set()
 
-    # Önce anlık görüntüler doğrulanır.
     if isinstance(snapshot, dict):
         for key in RESOURCE_KEYS:
             item = snapshot.get(key)
@@ -555,8 +598,6 @@ def update_resource_records(payload):
 
                 valid_snapshots.add(key)
 
-    # Aynı turda snapshot bulunan kaynak için delta uygulanmaz.
-    # Böylece çift sayım engellenir.
     if isinstance(changes, list):
         for item in changes[:20]:
             if not isinstance(item, dict):
@@ -586,7 +627,6 @@ def update_resource_records(payload):
             ):
                 continue
 
-            # Aynı hareketin tekrar kaydedilmesini engelle.
             signature = hashlib.sha256(
                 f"{st.session_state.decision_count}|{key}|"
                 f"{delta}|{reason}|{evidence}".encode("utf-8")
@@ -646,6 +686,7 @@ def update_decision_followups(payload):
         return
 
     followups = payload.get("decision_followups")
+
     if not isinstance(followups, list):
         return
 
@@ -656,23 +697,33 @@ def update_decision_followups(payload):
         "status": 80,
         "evaluation": 500
     }
+
     decisions = st.session_state.decision_history
 
     for followup in followups[:20]:
         if not isinstance(followup, dict):
             continue
-        decision_id = str(followup.get("decision_id", "")).strip()
+
+        decision_id = str(
+            followup.get("decision_id", "")
+        ).strip()
+
         if not decision_id:
             continue
+
         for decision in decisions:
             if decision.get("decision_id") == decision_id:
                 for field, limit in fields.items():
                     value = followup.get(field)
+
                     if value is None:
                         continue
+
                     value = str(value).strip()
+
                     if value:
                         decision[field] = value[:limit]
+
                 break
 
 
@@ -693,7 +744,7 @@ def apply_state_update(payload):
 
 def export_simulation():
     data = {
-        "version": "2.4.1",
+        "version": "2.4.2",
         "exported_at": datetime.now().isoformat(),
         "student_name": st.session_state.student_name,
         "student_department": st.session_state.student_department,
@@ -734,7 +785,9 @@ def import_simulation(uploaded_file):
         if not isinstance(data, dict):
             raise ValueError("Kayıt dosyası geçerli değil.")
 
-        if data.get("version") not in ["2.3", "2.4", "2.4.1"]:
+        if data.get("version") not in [
+            "2.3", "2.4", "2.4.1", "2.4.2"
+        ]:
             raise ValueError("Desteklenmeyen kayıt dosyası sürümü.")
 
         required = [
@@ -761,7 +814,6 @@ def import_simulation(uploaded_file):
             if key in data:
                 st.session_state[key] = data[key]
 
-        # Eski kayıtlardaki durumlar korunur; yeni durum da geçerlidir.
         for issue in st.session_state.issues:
             if issue.get("status") not in ISSUE_STATUSES:
                 issue["status"] = "Açık"
@@ -901,7 +953,7 @@ st.markdown(
 )
 
 st.caption(
-    "Sürüm 2.4 | Karar Takibi, Denetimli Kriz Hafızası ve Adaptif Simülasyon"
+    "Sürüm 2.4.2 | Karar Takibi, Kriz Hafızası ve Geliştirilmiş Gemini Hata Yönetimi"
 )
 
 st.divider()
@@ -1305,7 +1357,7 @@ JSON kuralları:
 - Aynı kaynak hareketini sonraki turlarda tekrar gönderme.
 - decision_followups yalnızca mevcut karar geçmişindeki karar numaralarını güncellemeli.
 - Bilgi talebi mesajında yeni bir yönetim kararı kaydı üretme.
-- Uygulanmamış kararı tamamlanmış olarak gösterme.
+- Uygulanmamış kararı tamamlanmış olarak göster.
 """
 
                 try:
@@ -1317,8 +1369,8 @@ JSON kuralları:
 
                     visible_answer, state_payload = extract_state_block(answer)
 
-                    # Önce yeni kararı geçmişe ekle; aynı turdaki AI follow-up bu kaydı bulabilsin.
                     new_decision_added = False
+
                     if message_type == "Yönetim kararı":
                         st.session_state.decision_history.append({
                             "decision_id": current_decision_id,
@@ -1332,21 +1384,33 @@ JSON kuralları:
                             "time": datetime.now().strftime("%d.%m.%Y %H:%M"),
                             "state_updated": False
                         })
+
                         new_decision_added = True
 
                     if isinstance(state_payload, dict):
                         state_backup = {
                             key: deepcopy(st.session_state[key])
-                            for key in ["issues", "resources", "resource_ledger", "resource_audit", "issue_counter", "decision_history"]
+                            for key in [
+                                "issues",
+                                "resources",
+                                "resource_ledger",
+                                "resource_audit",
+                                "issue_counter",
+                                "decision_history"
+                            ]
                         }
+
                         try:
                             apply_state_update(state_payload)
+
                             if new_decision_added:
                                 st.session_state.decision_history[-1]["state_updated"] = True
+
                         except Exception:
                             for key, value in state_backup.items():
                                 st.session_state[key] = value
                             raise
+
                     else:
                         st.session_state.last_error = (
                             "Bu turda yapılandırılmış hafıza güncellenemedi. "
@@ -1369,13 +1433,15 @@ JSON kuralları:
 
                 except Exception as exc:
 
-                    st.session_state.messages.pop()
+                    # Kullanıcının mesajını geçmişte koru.
+                    # Servis hatasında mesaj silinmez.
 
                     if message_type == "Yönetim kararı":
                         st.session_state.decision_history = [
                             item for item in st.session_state.decision_history
                             if item.get("decision_id") != current_decision_id
                         ]
+
                         st.session_state.decision_count = max(
                             0,
                             st.session_state.decision_count - 1
@@ -1385,6 +1451,11 @@ JSON kuralları:
                     st.session_state.last_error = str(exc)
 
                     st.error(f"Yanıt oluşturulamadı: {exc}")
+
+                    st.info(
+                        "Mesajınız konuşma geçmişinde korundu. "
+                        "Servis normale döndüğünde kararınızı yeniden gönderebilirsiniz."
+                    )
 
 
     if st.session_state.last_error:
@@ -1426,8 +1497,13 @@ JSON kuralları:
 
                     if status == "Çözüldü":
                         st.success(status)
-                    elif status in ["Müdahale ediliyor", "Kısmen kontrol altında"]:
+
+                    elif status in [
+                        "Müdahale ediliyor",
+                        "Kısmen kontrol altında"
+                    ]:
                         st.warning(status)
+
                     else:
                         st.error(status)
 
@@ -1474,6 +1550,7 @@ JSON kuralları:
 
             if qty is None:
                 st.write(f"**{label}:** Sayısal miktar doğrulanmadı.")
+
             else:
                 st.write(
                     f"**{label}:** {qty} {entry.get('unit', '')}"
@@ -1784,10 +1861,9 @@ if st.session_state.started:
 st.divider()
 
 st.caption(
-    "APIkriz © 2026 | Dijital Sağlık Kriz Yönetimi Platformu | Sürüm 2.4.1"
+    "APIkriz © 2026 | Dijital Sağlık Kriz Yönetimi Platformu | Sürüm 2.4.2"
 )
 
 st.caption(
     "Eğitim ve simülasyon amaçlıdır. Gerçek klinik kararların yerini almaz."
 )
- 
