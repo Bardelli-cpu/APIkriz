@@ -134,7 +134,10 @@ RESOURCE_KEYS = [
 ]
 
 ISSUE_STATUSES = [
-    "Açık", "Müdahale ediliyor", "Çözüldü"
+    "Açık",
+    "Müdahale ediliyor",
+    "Kısmen kontrol altında",
+    "Çözüldü"
 ]
 
 CRITERIA = {
