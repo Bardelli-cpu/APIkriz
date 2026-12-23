@@ -8,9 +8,9 @@ import hashlib
 from copy import deepcopy
 
 # =========================================================
-# APIKRIZ 2.4.1
+# APIKRIZ 2.4
 # Karar Takibi | Kriz Hafızası | Kaynak Kontrolü
-# Geliştirilmiş hata yönetimi | Karar sonuçları | JSON Kayıt
+# Zorluk Seviyeleri | Başarı Karnesi | JSON Kayıt
 # =========================================================
 
 st.set_page_config(
@@ -134,10 +134,7 @@ RESOURCE_KEYS = [
 ]
 
 ISSUE_STATUSES = [
-    "Açık",
-    "Müdahale ediliyor",
-    "Kısmen kontrol altında",
-    "Çözüldü"
+    "Açık", "Müdahale ediliyor", "Çözüldü"
 ]
 
 CRITERIA = {
@@ -198,7 +195,6 @@ DEFAULTS = {
     "resource_audit": [],
     "issue_counter": 0,
     "last_error": None,
-    "pending_request": None,
     "turn_busy": False,
     "simulation_id": None
 }
@@ -301,35 +297,26 @@ SON KAYNAK HAREKETLERİ:
 # =========================================================
 
 def classify_message(message):
-    """Bilgi talebini, açık yönetim talimatlarından ayırır."""
-    text = re.sub(r"\s+", " ", str(message or "").casefold()).strip()
+    """
+    Yönetim kararı ile bilgi sorusunu ayırır.
+    Belirsiz mesajlar otomatik olarak karar kabul edilmez.
+    """
 
-    question_markers = [
-        "kaç", "ne kadar", "ne durumda", "hangi", "kim",
-        "ne zaman", "nasıl", "neden", "niçin", "bilgi ver",
-        "bilgi istiyorum", "rapor ver", "rapor istiyorum",
-        "belirtir misin", "söyler misin", "öğrenmek istiyorum",
-        "durumu nedir", "mevcut durum"
-    ]
+    text = message.casefold()
+
     action_words = [
-        "görevlendir", "görevlendirilsin", "çağır", "çağrılsın",
-        "başlat", "başlatılsın", "uygula", "uygulansın",
-        "açıl", "açılsın", "talimat ver", "emrediyorum",
-        "sağlansın", "koordine et", "koordine edilsin",
-        "nakledilsin", "bildirilsin", "hazırlansın", "yapılsın",
-        "yürütülsün", "derhal", "öncelik ver", "devreye alın",
-        "devreye alınsın", "toplantı düzenle", "planla",
-        "planlansın", "artır", "azalt", "güçlendir",
-        "güçlendirilsin", "gönderilsin", "oluşturulsun",
-        "uygulamaya alın", "kontrol edilsin", "temin edilsin"
+        "görevlendir", "görevlendirilsin", "çağır", "çağrı",
+        "başlat", "uygula", "uygulansın", "açıl", "açılsın",
+        "talimat", "emrediyorum", "istiyorum", "sağlansın",
+        "koordine et", "koordine edilsin", "nakledilsin",
+        "bildirilsin", "hazırlansın", "yapılsın", "yürütülsün",
+        "derhal", "öncelik ver", "devreye alın", "devreye alınsın",
+        "toplantı düzenle", "planla", "planlansın",
+        "artır", "azalt", "güçlendir", "güçlendirilsin"
     ]
 
-    # Açık bir talimat varsa, soru eki içerse bile karar olarak sınıflandır.
     if any(word in text for word in action_words):
         return "Yönetim kararı"
-
-    if "?" in text or any(word in text for word in question_markers):
-        return "Bilgi / açıklama"
 
     return "Bilgi / açıklama"
 
@@ -338,8 +325,7 @@ def classify_message(message):
 # GEMINI İSTEĞİ
 # =========================================================
 
-def ask_ai(prompt, retries=3):
-    """Geçici servis hatalarında sınırlı üstel bekleme ile yeniden dener."""
+def ask_ai(prompt, retries=1):
     if client is None:
         raise RuntimeError(
             "Gemini bağlantısı kurulamadı. "
@@ -354,41 +340,46 @@ def ask_ai(prompt, retries=3):
                 model=MODEL,
                 contents=prompt
             )
+
             answer = getattr(response, "text", None)
+
             if answer and answer.strip():
                 return answer.strip()
+
             raise RuntimeError("Yapay zekâ boş yanıt döndürdü.")
 
         except Exception as exc:
             last_exception = exc
             error_text = str(exc).lower()
 
-            if any(term in error_text for term in [
-                "429", "resource_exhausted", "quota"
-            ]):
+            if (
+                "429" in error_text
+                or "resource_exhausted" in error_text
+                or "quota" in error_text
+            ):
                 if any(term in error_text for term in [
                     "per day", "perday", "requestsperday",
                     "free_tier_requests", "daily"
                 ]):
                     raise RuntimeError(
-                        "Gemini günlük ücretsiz kullanım kotası dolmuş. "
-                        "Kota yenilendiğinde yeniden deneyebilirsiniz."
+                        "Günlük Gemini ücretsiz kullanım kotası dolmuş. "
+                        "Kota yenilendiğinde tekrar deneyebilirsiniz."
                     ) from exc
+
                 raise RuntimeError(
                     "Gemini API istek sınırına ulaşıldı. "
-                    "Birkaç dakika bekleyip yeniden deneyin."
+                    "Birkaç dakika bekleyip tekrar deneyin."
                 ) from exc
 
             transient = any(term in error_text for term in [
-                "503", "500", "502", "504", "unavailable",
-                "timeout", "timed out", "connection reset",
-                "deadline_exceeded", "temporarily unavailable"
+                "503", "500", "unavailable", "timeout",
+                "timed out", "connection reset"
             ])
+
             if not transient or attempt >= retries:
                 break
 
-            # 2, 4 ve 8 saniyelik artan bekleme süreleri.
-            time.sleep(2 ** (attempt + 1))
+            time.sleep(2)
 
     raise RuntimeError(f"Gemini yanıtı alınamadı: {last_exception}")
 
@@ -474,14 +465,9 @@ def update_issue_records(incoming_issues):
                 item.get("reopened_reason", "")
             ).strip()
 
-            # Statü geriye ancak açık ve somut bir bozulma gerekçesi varsa dönebilir.
             if old_status == "Çözüldü" and status != "Çözüldü":
                 if len(reopened_reason) < 25:
                     status = "Çözüldü"
-
-            elif old_status == "Kısmen kontrol altında" and status in ["Açık", "Müdahale ediliyor"]:
-                if len(reopened_reason) < 25:
-                    status = "Kısmen kontrol altında"
 
             elif old_status == "Müdahale ediliyor" and status == "Açık":
                 if len(reopened_reason) < 25:
@@ -495,16 +481,7 @@ def update_issue_records(incoming_issues):
             })
 
         else:
-            # JSON'dan yüklenmiş kayıtlarda sayaç geride kalmış olabilir.
-            existing_numbers = []
-            for old_issue in current:
-                match = re.search(r"(\d+)$", str(old_issue.get("issue_id", "")))
-                if match:
-                    existing_numbers.append(int(match.group(1)))
-            st.session_state.issue_counter = max(
-                st.session_state.issue_counter,
-                max(existing_numbers, default=0)
-            ) + 1
+            st.session_state.issue_counter += 1
 
             record = {
                 "issue_id": f"OLAY-{st.session_state.issue_counter:04d}",
@@ -720,7 +697,7 @@ def apply_state_update(payload):
 
 def export_simulation():
     data = {
-        "version": "2.4.1",
+        "version": "2.4",
         "exported_at": datetime.now().isoformat(),
         "student_name": st.session_state.student_name,
         "student_department": st.session_state.student_department,
@@ -761,7 +738,7 @@ def import_simulation(uploaded_file):
         if not isinstance(data, dict):
             raise ValueError("Kayıt dosyası geçerli değil.")
 
-        if data.get("version") not in ["2.3", "2.4", "2.4.1"]:
+        if data.get("version") not in ["2.3", "2.4"]:
             raise ValueError("Desteklenmeyen kayıt dosyası sürümü.")
 
         required = [
@@ -796,26 +773,6 @@ def import_simulation(uploaded_file):
             except Exception:
                 st.session_state.start_time = None
 
-        # Eski sürüm kayıtlarını yeni alanlarla uyumlu hale getir.
-        for decision in st.session_state.decision_history:
-            if isinstance(decision, dict):
-                decision.setdefault("responsible_unit", "")
-                decision.setdefault("expected_outcome", "")
-                decision.setdefault("actual_outcome", "")
-                decision.setdefault("status", "İzleniyor")
-                decision.setdefault("evaluation", "")
-
-        issue_numbers = []
-        for issue in st.session_state.issues:
-            match = re.search(r"(\d+)$", str(issue.get("issue_id", "")))
-            if match:
-                issue_numbers.append(int(match.group(1)))
-
-        st.session_state.issue_counter = max(
-            st.session_state.issue_counter,
-            max(issue_numbers, default=0)
-        )
-
         if not st.session_state.simulation_id:
             st.session_state.simulation_id = "APIKRIZ-" + hashlib.sha256(
                 str(datetime.now()).encode()
@@ -824,7 +781,7 @@ def import_simulation(uploaded_file):
         return True, "Simülasyon kaydı başarıyla yüklendi."
 
     except Exception as exc:
-        return False, f"Simülasyon kaydı yüklenemedi: {exc}"
+        return False, f"Kayıt yüklenemedi: {exc}"
 
 
 # =========================================================
@@ -943,7 +900,7 @@ st.markdown(
 )
 
 st.caption(
-    "Sürüm 2.4.1 | Geliştirilmiş Karar Takibi, Kriz Hafızası ve Hata Yönetimi"
+    "Sürüm 2.4 | Karar Takibi, Denetimli Kriz Hafızası ve Adaptif Simülasyon"
 )
 
 st.divider()
@@ -1133,7 +1090,6 @@ if not st.session_state.started:
             st.session_state.resource_ledger = fresh_resource_ledger()
             st.session_state.resource_audit = []
             st.session_state.issue_counter = 0
-            st.session_state.pending_request = None
 
             st.session_state.simulation_id = (
                 "APIKRIZ-" +
@@ -1191,52 +1147,37 @@ if st.session_state.started:
 
     if not st.session_state.evaluated:
 
-        pending = st.session_state.pending_request
-        retry_requested = False
-
-        if pending:
-            st.warning(
-                "Önceki mesaj Gemini'den yanıt alınamadığı için beklemede. "
-                "Mesajınız korunmuştur; yeniden denediğinizde ikinci kez eklenmeyecektir."
-            )
-            retry_requested = st.button(
-                "↻ Önceki mesajı yeniden dene",
-                type="primary",
-                use_container_width=True
-            )
-            user_input = pending.get("content") if retry_requested else None
-            is_retry = bool(retry_requested)
-        else:
-            user_input = st.chat_input(
-                "Yönetim kararınızı, talimatınızı veya bilgi talebinizi yazın..."
-            )
-            is_retry = False
+        user_input = st.chat_input(
+            "Yönetim kararınızı, talimatınızı veya bilgi talebinizi yazın..."
+        )
 
         if user_input:
+
             if len(user_input.strip()) < 5:
                 st.warning("Lütfen mesajınızı biraz daha ayrıntılı yazın.")
+
             elif st.session_state.turn_busy:
                 st.warning("Önceki işlem devam ediyor.")
+
             else:
-                message_type = (
-                    pending.get("message_type") if is_retry
-                    else classify_message(user_input)
-                )
-                current_turn = st.session_state.decision_count + (
-                    1 if message_type == "Yönetim kararı" else 0
-                )
-                current_decision_id = (
-                    f"KARAR-{current_turn:03d}"
-                    if message_type == "Yönetim kararı" else None
-                )
+
+                message_type = classify_message(user_input)
 
                 st.session_state.turn_busy = True
 
-                if not is_retry:
-                    st.session_state.messages.append({
-                        "role": "user",
-                        "content": user_input
-                    })
+                st.session_state.messages.append({
+                    "role": "user",
+                    "content": user_input
+                })
+
+                if message_type == "Yönetim kararı":
+                    st.session_state.decision_count += 1
+
+                current_decision_id = (
+                    f"KARAR-{st.session_state.decision_count:03d}"
+                    if message_type == "Yönetim kararı"
+                    else None
+                )
 
                 history = build_history()
 
@@ -1267,28 +1208,37 @@ YAPILANDIRILMIŞ MEVCUT HAFIZA:
 {state_summary()}
 
 GÖREVİN:
+
 1. Öğrencinin mesajını dikkatle değerlendir.
 2. Bilgi talebi ise doğrudan bilgi ver; otomatik olarak yönetim kararı sayma.
 3. Yönetim kararı ise kararın güçlü ve zayıf yönlerini değerlendir.
-4. Talimatların uygulanıp uygulanmadığını ayırt et; uygulanmamış talimatı uygulanmış kabul etme.
-5. Önceki olayların durumunu tutarlı biçimde takip et; çözülmüş olayı gerekçesiz yeniden açma.
-6. Önceki kararların gecikmiş sonuçlarını gerektiğinde göster.
-7. Kaynak miktarlarını uydurma; bilinmeyen miktarları bilinmiyor olarak belirt.
-8. Öğrencinin kararlarının olumsuz sonuçlarını da gerçekçi biçimde göster.
-9. Zorluk seviyesine uygun yeni gelişmeler üret.
-10. Öğrenciye her durumda haklı olduğunu söyleme; liderlik, koordinasyon ve önceliklendirmeyi değerlendir.
-11. Gerçek tıbbi tedavi talimatı verme. Klinik kararları yetkili sağlık personeline bırak.
+4. Talimatların uygulanıp uygulanmadığını ayırt et.
+5. Uygulanmamış talimatı uygulanmış kabul etme.
+6. Önceki olayların durumunu tutarlı biçimde takip et.
+7. Çözülmüş olayı gerekçesiz yeniden açma.
+8. Önceki kararların gecikmiş sonuçlarını gerektiğinde göster.
+9. Kaynak miktarlarını uydurma.
+10. Öğrencinin kararlarının olumsuz sonuçlarını da gerçekçi biçimde göster.
+11. Zorluk seviyesine uygun yeni gelişmeler üret.
+12. Öğrenciye her durumda haklı olduğunu söyleme.
+13. Öğrencinin liderlik yaklaşımını, koordinasyonunu ve önceliklendirmesini değerlendir.
+14. Gerçek tıbbi tedavi talimatı verme. Klinik kararları yetkili sağlık personeline bırak.
 
 KARAR TAKİBİ:
-Karar varsa sorumlu birim, beklenen sonuç, gerçekleşen sonuç, uygulama durumu,
-gecikme/aksama nedeni ve karar değerlendirmesini JSON alanlarına yaz.
-Karar numarası: {current_decision_id or "Yok"}
-Karar takip statüsü şu değerlerden biri olsun: "İzleniyor", "Devam ediyor",
-"Kısmen tamamlandı", "Tamamlandı", "Gecikmede", "Engellendi".
-Sorumlu birimi ve beklenen sonucu boş bırakmamaya çalış; ancak bilinmiyorsa
-uydurma ve "Belirlenecek" yaz.
 
-GÖRÜNÜR YANIT BAŞLIKLARI:
+Öğrencinin son mesajı bir yönetim kararı ise bu karar için:
+- Sorumlu birimi,
+- Beklenen sonucu,
+- Gerçekleşen sonucu,
+- Uygulama durumunu,
+- Gecikme veya aksama nedenini,
+- Kararın değerlendirmesini
+takip et.
+
+Karar numarası: {current_decision_id or "Yok"}
+
+Görünür yanıtında şu başlıkları kullan:
+
 - Kararınızın değerlendirilmesi
 - Sahadaki olumlu ve olumsuz sonuçlar
 - Önceki kararların sonuçları
@@ -1297,10 +1247,11 @@ GÖRÜNÜR YANIT BAŞLIKLARI:
 - Çözülmesi gereken sorunlar
 - Yeni yönetim kararınız
 
-DİL: Türkçe, profesyonel, kurumsal ve gerçekçi.
+DİL:
+Türkçe, profesyonel, kurumsal ve gerçekçi.
 Öğrenciye "Sayın Yöneticim" diye hitap et.
 
-Yanıtın sonuna kullanıcıya gösterilmeyecek JSON durum bloğu ekle.
+YANITIN SONUNA kullanıcıya gösterilmeyecek bir JSON durum bloğu ekle.
 
 <APIKRIZ_STATE>
 {{
@@ -1341,94 +1292,79 @@ Yanıtın sonuna kullanıcıya gösterilmeyecek JSON durum bloğu ekle.
 }}
 </APIKRIZ_STATE>
 
-JSON KURALLARI:
+JSON kuralları:
 - Geçerli JSON üret.
-- Mevcut olayları koru ve güncelle; aynı olay için yeni kayıt oluşturma.
-- Olay statüleri yalnızca "Açık", "Müdahale ediliyor", "Kısmen kontrol altında", "Çözüldü" olsun.
-- Bir olayın statüsünü geriye alıyorsan reopened_reason alanında somut gerekçe yaz.
-- Bilinmeyen kaynak miktarlarında quantity=null kullan.
+- Mevcut olayları koru ve güncelle.
+- Aynı olay için yeni kayıt oluşturma.
+- Bilinmeyen miktarlarda quantity=null kullan.
 - Snapshot miktarları açık rapor kanıtına dayanmalı.
 - Snapshot ile aynı kaynağa ait delta hareketini aynı turda birlikte gönderme.
 - resource_changes yalnızca bu turda gerçekleşen net değişimleri içermeli.
 - Aynı kaynak hareketini sonraki turlarda tekrar gönderme.
 - decision_followups yalnızca mevcut karar geçmişindeki karar numaralarını güncellemeli.
-- Son mesaj bilgi talebiyse yeni yönetim kararı kaydı üretme.
-- Uygulanmamış kararı tamamlanmış gösterme.
+- Bilgi talebi mesajında yeni bir yönetim kararı kaydı üretme.
+- Uygulanmamış kararı tamamlanmış olarak gösterme.
 """
 
                 try:
-                    with st.spinner("Kriz koordinatörü gelişmeleri değerlendiriyor..."):
+
+                    with st.spinner(
+                        "Kriz koordinatörü gelişmeleri değerlendiriyor..."
+                    ):
                         answer = ask_ai(prompt)
 
                     visible_answer, state_payload = extract_state_block(answer)
 
-                    # Durum değişiklikleri tek işlem gibi uygulanır.
-                    state_keys = [
-                        "decision_count", "decision_history", "issues",
-                        "resources", "resource_ledger", "resource_audit",
-                        "issue_counter"
-                    ]
-                    state_backup = {
-                        key: deepcopy(st.session_state[key])
-                        for key in state_keys
-                    }
-
-                    try:
-                        if message_type == "Yönetim kararı":
-                            st.session_state.decision_history.append({
-                                "decision_id": current_decision_id,
-                                "type": "Yönetim kararı",
-                                "decision": user_input,
-                                "responsible_unit": "",
-                                "expected_outcome": "",
-                                "actual_outcome": "",
-                                "status": "İzleniyor",
-                                "evaluation": visible_answer[:1500],
-                                "time": datetime.now().strftime("%d.%m.%Y %H:%M"),
-                                "state_updated": isinstance(state_payload, dict)
-                            })
-                            st.session_state.decision_count = current_turn
-
-                        if isinstance(state_payload, dict):
-                            apply_state_update(state_payload)
-                        else:
-                            st.session_state.last_error = (
-                                "Yanıt alındı ancak yapılandırılmış kriz hafızası "
-                                "bu turda güncellenemedi. Karar ve sohbet kaydı korundu."
-                            )
-
-                    except Exception:
-                        for key, value in state_backup.items():
-                            st.session_state[key] = value
-                        raise
+                    if isinstance(state_payload, dict):
+                        apply_state_update(state_payload)
+                    else:
+                        st.session_state.last_error = (
+                            "Bu turda yapılandırılmış hafıza güncellenemedi. "
+                            "Sohbet yanıtı kaydedildi."
+                        )
 
                     st.session_state.messages.append({
                         "role": "assistant",
                         "content": visible_answer
                     })
-                    st.session_state.pending_request = None
+
+                    if message_type == "Yönetim kararı":
+                        st.session_state.decision_history.append({
+                            "decision_id": current_decision_id,
+                            "type": "Yönetim kararı",
+                            "decision": user_input,
+                            "responsible_unit": "",
+                            "expected_outcome": "",
+                            "actual_outcome": "",
+                            "status": "İzleniyor",
+                            "evaluation": visible_answer[:1500],
+                            "time": datetime.now().strftime("%d.%m.%Y %H:%M"),
+                            "state_updated": isinstance(state_payload, dict)
+                        })
+
                     st.session_state.last_error = (
-                        None if isinstance(state_payload, dict)
+                        None
+                        if isinstance(state_payload, dict)
                         else st.session_state.last_error
                     )
+
                     st.session_state.turn_busy = False
                     st.rerun()
 
                 except Exception as exc:
-                    # Öğrencinin mesajını silme. Yeniden deneme aynı mesajı
-                    # ikinci kez konuşma geçmişine eklemeden işler.
-                    st.session_state.pending_request = {
-                        "content": user_input,
-                        "message_type": message_type,
-                        "decision_id": current_decision_id
-                    }
+
+                    st.session_state.messages.pop()
+
+                    if message_type == "Yönetim kararı":
+                        st.session_state.decision_count = max(
+                            0,
+                            st.session_state.decision_count - 1
+                        )
+
                     st.session_state.turn_busy = False
                     st.session_state.last_error = str(exc)
-                    st.error(
-                        f"Yanıt oluşturulamadı: {exc} "
-                        "Mesajınız korunmuştur. Yeniden dene düğmesini kullanabilirsiniz."
-                    )
-                    st.rerun()
+
+                    st.error(f"Yanıt oluşturulamadı: {exc}")
 
 
     if st.session_state.last_error:
@@ -1470,7 +1406,7 @@ JSON KURALLARI:
 
                     if status == "Çözüldü":
                         st.success(status)
-                    elif status in ["Müdahale ediliyor", "Kısmen kontrol altında"]:
+                    elif status == "Müdahale ediliyor":
                         st.warning(status)
                     else:
                         st.error(status)
@@ -1828,9 +1764,9 @@ if st.session_state.started:
 st.divider()
 
 st.caption(
-    "APIkriz © 2026 | Dijital Sağlık Kriz Yönetimi Platformu | Sürüm 2.4.1"
+    "APIkriz © 2026 | Dijital Sağlık Kriz Yönetimi Platformu | Sürüm 2.4"
 )
 
 st.caption(
     "Eğitim ve simülasyon amaçlıdır. Gerçek klinik kararların yerini almaz."
-) 
+)
