@@ -8,7 +8,7 @@ import hashlib
 from copy import deepcopy
 
 # =========================================================
-# APIKRIZ 2.4
+# APIKRIZ 2.4.1
 # Karar Takibi | Kriz Hafızası | Kaynak Kontrolü
 # Zorluk Seviyeleri | Başarı Karnesi | JSON Kayıt
 # =========================================================
@@ -134,7 +134,7 @@ RESOURCE_KEYS = [
 ]
 
 ISSUE_STATUSES = [
-    "Açık", "Müdahale ediliyor", "Çözüldü"
+    "Açık", "Müdahale ediliyor", "Kısmen kontrol altında", "Çözüldü"
 ]
 
 CRITERIA = {
@@ -297,27 +297,32 @@ SON KAYNAK HAREKETLERİ:
 # =========================================================
 
 def classify_message(message):
-    """
-    Yönetim kararı ile bilgi sorusunu ayırır.
-    Belirsiz mesajlar otomatik olarak karar kabul edilmez.
-    """
+    """Açık bilgi sorularını karardan ayırır; yalnızca belirgin talimatları karar sayar."""
+    text = re.sub(r"\s+", " ", str(message or "").casefold()).strip()
 
-    text = message.casefold()
-
-    action_words = [
-        "görevlendir", "görevlendirilsin", "çağır", "çağrı",
-        "başlat", "uygula", "uygulansın", "açıl", "açılsın",
-        "talimat", "emrediyorum", "istiyorum", "sağlansın",
-        "koordine et", "koordine edilsin", "nakledilsin",
-        "bildirilsin", "hazırlansın", "yapılsın", "yürütülsün",
-        "derhal", "öncelik ver", "devreye alın", "devreye alınsın",
-        "toplantı düzenle", "planla", "planlansın",
-        "artır", "azalt", "güçlendir", "güçlendirilsin"
+    question_patterns = [
+        r"\?", r"\bkaç\b", r"\bne kadar\b", r"\bne durumda\b",
+        r"\bkim(ler)?\b", r"\bhangi\b", r"\bnerede\b",
+        r"\bne zaman\b", r"\bnasıl\b", r"\bmi\b", r"\bmı\b",
+        r"\bmu\b", r"\bmü\b", r"\bbilgi(\s+ver|\s+ist|\s+al)"
     ]
+    # Açıkça emir/talimat bildiren kalıplar, soru sözcüklerinden önce kontrol edilir.
+    explicit_actions = [
+        r"\bgörevlendir\w*\b", r"\bçağır\w*\b", r"\bbaşlat\w*\b",
+        r"\buygula\w*\b", r"\baç(?:ılsın|ın|ınsın|alım)?\b",
+        r"\bkoordine\s+et\w*\b", r"\bnaklet\w*\b",
+        r"\bbildirilsin\b", r"\bhazırlansın\b", r"\byapılsın\b",
+        r"\byürütülsün\b", r"\bdevreye\s+al\w*\b",
+        r"\böncelik\s+ver\w*\b", r"\btoplantı\s+düzenle\w*\b",
+        r"\bplanla(?:n|nacak|nsın)?\b", r"\bartır\w*\b",
+        r"\bazalt\w*\b", r"\bgüçlendir\w*\b", r"\bsağlansın\b",
+        r"\btalimat\s+ver\w*\b", r"\bemrediyorum\b"
+    ]
+    has_action = any(re.search(pattern, text) for pattern in explicit_actions)
+    has_question = any(re.search(pattern, text) for pattern in question_patterns)
 
-    if any(word in text for word in action_words):
+    if has_action and not (has_question and not re.search(r"\b(derhal|hemen|ivedilikle)\b", text)):
         return "Yönetim kararı"
-
     return "Bilgi / açıklama"
 
 
@@ -641,42 +646,33 @@ def update_decision_followups(payload):
         return
 
     followups = payload.get("decision_followups")
-
     if not isinstance(followups, list):
         return
 
+    fields = {
+        "responsible_unit": 150,
+        "expected_outcome": 300,
+        "actual_outcome": 500,
+        "status": 80,
+        "evaluation": 500
+    }
     decisions = st.session_state.decision_history
 
     for followup in followups[:20]:
         if not isinstance(followup, dict):
             continue
-
-        decision_id = str(
-            followup.get("decision_id", "")
-        ).strip()
-
+        decision_id = str(followup.get("decision_id", "")).strip()
+        if not decision_id:
+            continue
         for decision in decisions:
             if decision.get("decision_id") == decision_id:
-                decision["responsible_unit"] = str(
-                    followup.get("responsible_unit", "")
-                )[:150]
-
-                decision["expected_outcome"] = str(
-                    followup.get("expected_outcome", "")
-                )[:300]
-
-                decision["actual_outcome"] = str(
-                    followup.get("actual_outcome", "")
-                )[:500]
-
-                decision["status"] = str(
-                    followup.get("status", decision.get("status", "İzleniyor"))
-                )[:80]
-
-                decision["evaluation"] = str(
-                    followup.get("evaluation", "")
-                )[:500]
-
+                for field, limit in fields.items():
+                    value = followup.get(field)
+                    if value is None:
+                        continue
+                    value = str(value).strip()
+                    if value:
+                        decision[field] = value[:limit]
                 break
 
 
@@ -697,7 +693,7 @@ def apply_state_update(payload):
 
 def export_simulation():
     data = {
-        "version": "2.4",
+        "version": "2.4.1",
         "exported_at": datetime.now().isoformat(),
         "student_name": st.session_state.student_name,
         "student_department": st.session_state.student_department,
@@ -738,7 +734,7 @@ def import_simulation(uploaded_file):
         if not isinstance(data, dict):
             raise ValueError("Kayıt dosyası geçerli değil.")
 
-        if data.get("version") not in ["2.3", "2.4"]:
+        if data.get("version") not in ["2.3", "2.4", "2.4.1"]:
             raise ValueError("Desteklenmeyen kayıt dosyası sürümü.")
 
         required = [
@@ -764,6 +760,11 @@ def import_simulation(uploaded_file):
         ]:
             if key in data:
                 st.session_state[key] = data[key]
+
+        # Eski kayıtlardaki durumlar korunur; yeni durum da geçerlidir.
+        for issue in st.session_state.issues:
+            if issue.get("status") not in ISSUE_STATUSES:
+                issue["status"] = "Açık"
 
         if data.get("start_time"):
             try:
@@ -1296,6 +1297,7 @@ JSON kuralları:
 - Geçerli JSON üret.
 - Mevcut olayları koru ve güncelle.
 - Aynı olay için yeni kayıt oluşturma.
+- Olay durumunu Açık, Müdahale ediliyor, Kısmen kontrol altında veya Çözüldü seçeneklerinden biriyle belirt.
 - Bilinmeyen miktarlarda quantity=null kullan.
 - Snapshot miktarları açık rapor kanıtına dayanmalı.
 - Snapshot ile aynı kaynağa ait delta hareketini aynı turda birlikte gönderme.
@@ -1315,19 +1317,8 @@ JSON kuralları:
 
                     visible_answer, state_payload = extract_state_block(answer)
 
-                    if isinstance(state_payload, dict):
-                        apply_state_update(state_payload)
-                    else:
-                        st.session_state.last_error = (
-                            "Bu turda yapılandırılmış hafıza güncellenemedi. "
-                            "Sohbet yanıtı kaydedildi."
-                        )
-
-                    st.session_state.messages.append({
-                        "role": "assistant",
-                        "content": visible_answer
-                    })
-
+                    # Önce yeni kararı geçmişe ekle; aynı turdaki AI follow-up bu kaydı bulabilsin.
+                    new_decision_added = False
                     if message_type == "Yönetim kararı":
                         st.session_state.decision_history.append({
                             "decision_id": current_decision_id,
@@ -1339,8 +1330,33 @@ JSON kuralları:
                             "status": "İzleniyor",
                             "evaluation": visible_answer[:1500],
                             "time": datetime.now().strftime("%d.%m.%Y %H:%M"),
-                            "state_updated": isinstance(state_payload, dict)
+                            "state_updated": False
                         })
+                        new_decision_added = True
+
+                    if isinstance(state_payload, dict):
+                        state_backup = {
+                            key: deepcopy(st.session_state[key])
+                            for key in ["issues", "resources", "resource_ledger", "resource_audit", "issue_counter", "decision_history"]
+                        }
+                        try:
+                            apply_state_update(state_payload)
+                            if new_decision_added:
+                                st.session_state.decision_history[-1]["state_updated"] = True
+                        except Exception:
+                            for key, value in state_backup.items():
+                                st.session_state[key] = value
+                            raise
+                    else:
+                        st.session_state.last_error = (
+                            "Bu turda yapılandırılmış hafıza güncellenemedi. "
+                            "Sohbet yanıtı kaydedildi."
+                        )
+
+                    st.session_state.messages.append({
+                        "role": "assistant",
+                        "content": visible_answer
+                    })
 
                     st.session_state.last_error = (
                         None
@@ -1356,6 +1372,10 @@ JSON kuralları:
                     st.session_state.messages.pop()
 
                     if message_type == "Yönetim kararı":
+                        st.session_state.decision_history = [
+                            item for item in st.session_state.decision_history
+                            if item.get("decision_id") != current_decision_id
+                        ]
                         st.session_state.decision_count = max(
                             0,
                             st.session_state.decision_count - 1
@@ -1406,7 +1426,7 @@ JSON kuralları:
 
                     if status == "Çözüldü":
                         st.success(status)
-                    elif status == "Müdahale ediliyor":
+                    elif status in ["Müdahale ediliyor", "Kısmen kontrol altında"]:
                         st.warning(status)
                     else:
                         st.error(status)
@@ -1764,9 +1784,10 @@ if st.session_state.started:
 st.divider()
 
 st.caption(
-    "APIkriz © 2026 | Dijital Sağlık Kriz Yönetimi Platformu | Sürüm 2.4"
+    "APIkriz © 2026 | Dijital Sağlık Kriz Yönetimi Platformu | Sürüm 2.4.1"
 )
 
 st.caption(
     "Eğitim ve simülasyon amaçlıdır. Gerçek klinik kararların yerini almaz."
 )
+ 
