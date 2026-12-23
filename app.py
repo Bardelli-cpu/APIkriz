@@ -1,4 +1,4 @@
-import streamlit as st
+ import streamlit as st
 from google import genai
 from datetime import datetime
 import json
@@ -1790,4 +1790,3 @@ st.caption(
 st.caption(
     "Eğitim ve simülasyon amaçlıdır. Gerçek klinik kararların yerini almaz."
 )
- 
