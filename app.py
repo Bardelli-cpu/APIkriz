@@ -823,8 +823,28 @@ def import_simulation(uploaded_file):
 
         return True, "Simülasyon kaydı başarıyla yüklendi."
 
-    except Exception as exc:
-        return False, f"Kayıt yüklenemedi: {exc}"
+    
+                except Exception as exc:
+                    # Öğrencinin mesajını koru.
+                    # Yeniden denemede mesaj ikinci kez eklenmez.
+                    st.session_state.pending_request = {
+                        "content": user_input,
+                        "message_type": message_type,
+                        "decision_id": current_decision_id
+                    }
+
+                    st.session_state.turn_busy = False
+                    st.session_state.last_error = str(exc)
+
+                    st.error(
+                        f"Yanıt oluşturulamadı: {exc} "
+                        "Mesajınız korunmuştur."
+                    )
+
+                    # Hata ekranını yenile ve yeniden deneme
+                    # düğmesinin görünmesini sağla.
+                    st.rerun()
+
 
 
 # =========================================================
