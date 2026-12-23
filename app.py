@@ -823,28 +823,8 @@ def import_simulation(uploaded_file):
 
         return True, "Simülasyon kaydı başarıyla yüklendi."
 
-    
-                except Exception as exc:
-                    # Öğrencinin mesajını koru.
-                    # Yeniden denemede mesaj ikinci kez eklenmez.
-                    st.session_state.pending_request = {
-                        "content": user_input,
-                        "message_type": message_type,
-                        "decision_id": current_decision_id
-                    }
-
-                    st.session_state.turn_busy = False
-                    st.session_state.last_error = str(exc)
-
-                    st.error(
-                        f"Yanıt oluşturulamadı: {exc} "
-                        "Mesajınız korunmuştur."
-                    )
-
-                    # Hata ekranını yenile ve yeniden deneme
-                    # düğmesinin görünmesini sağla.
-                    st.rerun()
-
+    except Exception as exc:
+        return False, f"Simülasyon kaydı yüklenemedi: {exc}"
 
 
 # =========================================================
@@ -1448,6 +1428,7 @@ JSON KURALLARI:
                         f"Yanıt oluşturulamadı: {exc} "
                         "Mesajınız korunmuştur. Yeniden dene düğmesini kullanabilirsiniz."
                     )
+                    st.rerun()
 
 
     if st.session_state.last_error:
@@ -1852,4 +1833,4 @@ st.caption(
 
 st.caption(
     "Eğitim ve simülasyon amaçlıdır. Gerçek klinik kararların yerini almaz."
-)
+) 
